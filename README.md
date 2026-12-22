@@ -1,11 +1,39 @@
-<div align="center">
+# joy — مربی شخصی یادگیری زبان انگلیسی
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+وب‌اپ PWA آفلاین‌اول با ظاهر Liquid Glass برای یادگیری روزانهٔ زبان انگلیسی ویژهٔ فارسی‌زبانان:
 
-  <h1>Built with AI Studio</h2>
+- **دادهٔ آفلاین و ایمن:** ذخیره‌سازی محلی با Dexie/IndexedDB و سرویس‌ورکر PWA
+- **زمان‌بندی FSRS و فرماندار بار:** سقف انرژی‌محور (۵، ۱۵ و ۲۵ دقیقه)، اولویت زمان بر تعداد آیتم، بازنشانی نرم بعد از غیبت، توازن روز استراحت و مرز روز ساعت ۴ صبح
+- **حالت بی‌صدا و کاملاً ساکت:** تبدیل زندهٔ تمرین‌های گفتار و شنیدار در میانهٔ جلسه بدون نیاز به ضبط صدا یا مجوز میکروفون
+- **شروع سرد و کنترل مرور:** دکمهٔ «اینو کاملاً بلدم» با چک ۳۰ روزه، «بلدم، دیرتر بیار» (۷/۱۴/۳۰ روز همراه با Undo) و درمان کلمهٔ لجوج
+- **آپدیت امن محتوا:** Upsert تراکنشی بستهٔ JSON (`schema_version: 3`) بدون دست‌کاری پیشرفت و یادداشت‌های شخصی
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## اجرای محلی
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+```bash
+npm install
+npm run dev
+```
 
-</div>
+برنامه روی `http://localhost:3000` بالا می‌آید.
+
+## تست‌های واحد (منطق دامنه)
+
+```bash
+npx --yes tsx --test tests/domain.test.ts
+```
+
+## بیلد و استقرار PWA
+
+```bash
+npm run lint
+npm run build
+npm run preview
+```
+
+### همگام‌سازی اختیاری Supabase
+
+اگر مایل به همگام‌سازی پیشرفت بین دستگاه‌ها هستید:
+1. فایل `supabase/migrations/0001_joy_schema.sql` را در پروژهٔ Supabase خود اجرا کنید.
+2. مقادیر `VITE_SUPABASE_URL` و `VITE_SUPABASE_ANON_KEY` را در محیط تنظیم کنید.
+در صورت نبود این متغیرها، اپ به‌صورت کامل در حالت محلی کار می‌کند و خروجی/ورودی پشتیبان JSON نیز در تنظیمات در دسترس است.
