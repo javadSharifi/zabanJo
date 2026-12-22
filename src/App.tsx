@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 import { AppErrorScreen, AppSplashScreen } from './components/AppSplashScreen';
+import { UpdateModal } from './components/UpdateModal';
 import {
   PhraseQueueSheet,
   ProgressMirrorSheet,
@@ -509,6 +510,8 @@ export default function App() {
           exiting={splashExiting}
         />
       )}
+
+      <UpdateModal />
       {/* Full-Bleed Animated Liquid Ambient Backdrop */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden z-0">
         <div
