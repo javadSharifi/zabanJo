@@ -294,6 +294,72 @@ html.dark .lesson-surface {
   animation: joySuccessPulse 0.72s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Professional Liquid Glass Splash Screen */
+@keyframes joySplashAuraA {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(-28px, 22px) scale(1.1); }
+}
+
+@keyframes joySplashAuraB {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(26px, -20px) scale(1.12); }
+}
+
+.joy-splash-aura-a { animation: joySplashAuraA 11s ease-in-out infinite; }
+.joy-splash-aura-b { animation: joySplashAuraB 13s ease-in-out infinite; }
+
+@keyframes joySplashMarkIn {
+  0% { opacity: 0; transform: scale(0.84) translateY(12px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+.joy-splash-mark-in {
+  animation: joySplashMarkIn 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes joySplashTextIn {
+  0% { opacity: 0; transform: translateY(10px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.joy-splash-text-in {
+  animation: joySplashTextIn 0.5s cubic-bezier(0.22, 1, 0.36, 1) 0.1s both;
+}
+
+.joy-splash-text-in-delay {
+  animation: joySplashTextIn 0.5s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
+}
+
+@keyframes joySplashPulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.96); }
+  50% { opacity: 0.95; transform: scale(1.06); }
+}
+
+.joy-splash-pulse {
+  animation: joySplashPulse 2.6s ease-in-out infinite;
+}
+
+.joy-splash-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(105deg, transparent, rgba(255, 255, 255, 0.34), transparent);
+  transform: translateX(180%) skewX(-20deg);
+  animation: joyShimmerSweep 3s ease-in-out 0.35s infinite;
+}
+
+@keyframes joySplashBarFlow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+
+.joy-splash-bar {
+  background: linear-gradient(90deg, #7c3aed, #c026d3, #0ea5e9, #7c3aed);
+  background-size: 200% 100%;
+  animation: joySplashBarFlow 1.8s linear infinite;
+}
+
 /* Hide scrollbars cleanly */
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }

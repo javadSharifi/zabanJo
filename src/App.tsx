@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Sparkles } from 'lucide-react';
+import { AppErrorScreen, AppSplashScreen } from './components/AppSplashScreen';
 import {
   PhraseQueueSheet,
   ProgressMirrorSheet,
@@ -64,6 +65,10 @@ interface ToastState {
 export default function App() {
   const isOnline = useOnlineStatus();
   const [loading, setLoading] = useState(true);
+  const [splashVisible, setSplashVisible] = useState(true);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [loadProgress, setLoadProgress] = useState(14);
+  const [loadStageLabel, setLoadStageLabel] = useState('در حال شروع...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<UserSettings | null>(null);
@@ -111,9 +116,9 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  const loadAllState = useCallback(async () => {
+  const loadAllState = useCallback(async (onBootProgress?: (pct: number, label: string) => void) => {
     const now = new Date();
-    const { settings: loadedSettings } = await bootstrapDatabase(now);
+    const { settings: loadedSettings } = await bootstrapDatabase(now, onBootProgress);
     const [
       allCourses,
       allSeasons,
@@ -179,12 +184,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadAllState()
-      .then(() => setLoading(false))
+    let active = true;
+    const minSplashStart = Date.now();
+    loadAllState((pct, label) => {
+      if (!active) return;
+      setLoadProgress(pct);
+      setLoadStageLabel(label);
+    })
+      .then(() => {
+        if (!active) return;
+        setLoadProgress(100);
+        setLoadStageLabel('آماده شد');
+        const elapsed = Date.now() - minSplashStart;
+        const holdMs = Math.max(0, 380 - elapsed);
+        window.setTimeout(() => {
+          if (!active) return;
+          setLoading(false);
+          setSplashExiting(true);
+          window.setTimeout(() => {
+            if (active) setSplashVisible(false);
+          }, 360);
+        }, holdMs);
+      })
       .catch((err) => {
+        if (!active) return;
         setErrorMsg((err as Error).message || 'خطا در آماده‌سازی پایگاه داده');
         setLoading(false);
+        setSplashVisible(false);
       });
+    return () => {
+      active = false;
+    };
   }, [loadAllState]);
 
   const isDark = useMemo(() => {
@@ -443,7 +473,7 @@ export default function App() {
     await upsertSavedPhrase({ ...phrase, status: 'archived' });
     await loadAllState();
     triggerToast('عبارت آرشیو شد', () => {
-      void upsertSavedPhrase({ ...phrase, status: 'active' }).then(loadAllState);
+      void upsertSavedPhrase({ ...phrase, status: 'active' }).then(() => loadAllState());
     });
   };
 
@@ -453,33 +483,16 @@ export default function App() {
     triggerToast(`«${phrase.phrase_en}» برای ۳۰ روز دیگر نگه داشته شد`);
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-[100dvh] flex items-center justify-center p-6 bg-[#F7F8FC] dark:bg-[#0E1017]">
-        <div className="joy-card rounded-[30px] px-8 py-6 text-center space-y-2">
-          <p className="text-base font-extrabold">در حال آماده‌سازی مربی شخصی joy...</p>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            بارگذاری واژگان و برنامهٔ امروز روی دستگاه
-          </p>
-        </div>
-      </div>
-    );
+  if (loading && !settings) {
+    return <AppSplashScreen progress={loadProgress} stageLabel={loadStageLabel} />;
   }
 
   if (errorMsg || !settings || !currentSeason) {
     return (
-      <div className="min-h-[100dvh] flex items-center justify-center p-6 bg-[#F7F8FC] dark:bg-[#0E1017]">
-        <div className="joy-card rounded-[30px] p-6 max-w-md text-center space-y-3">
-          <p className="text-sm font-bold text-rose-600">{errorMsg || 'خطا در راه‌اندازی'}</p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="min-h-[44px] px-5 rounded-full bg-violet-600 text-white text-xs font-bold"
-          >
-            تلاش دوباره
-          </button>
-        </div>
-      </div>
+      <AppErrorScreen
+        message={errorMsg || 'خطا در راه‌اندازی'}
+        onRetry={() => window.location.reload()}
+      />
     );
   }
 
@@ -489,6 +502,13 @@ export default function App() {
         settings.reduced_motion ? 'joy-reduced-motion' : ''
       }`}
     >
+      {splashVisible && (
+        <AppSplashScreen
+          progress={loadProgress}
+          stageLabel={loadStageLabel}
+          exiting={splashExiting}
+        />
+      )}
       {/* Full-Bleed Animated Liquid Ambient Backdrop */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden z-0">
         <div

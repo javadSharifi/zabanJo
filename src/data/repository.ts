@@ -342,12 +342,17 @@ function writePendingPacks(pending: string[]): void {
   }
 }
 
-export async function bootstrapDatabase(now = new Date()): Promise<{
+export async function bootstrapDatabase(
+  now = new Date(),
+  onProgress?: (percent: number, label: string) => void
+): Promise<{
   settings: UserSettings;
   wordCount: number;
 }> {
+  onProgress?.(20, 'باز کردن حافظهٔ محلی');
   const settings = await ensureSettings(now);
 
+  onProgress?.(38, 'آماده‌سازی برنامهٔ درسی');
   // Seed curriculum tables (seasons, missions, grammar, stories) idempotently
   await db.transaction(
     'rw',
@@ -386,6 +391,10 @@ export async function bootstrapDatabase(now = new Date()): Promise<{
 
   let wordCount = activeWordCount;
   if (needsActiveBundle && activeProfile.bundled) {
+    onProgress?.(
+      58,
+      `دریافت واژگان ${activeProfile.nativeName} (${activeProfile.bundledWordCount?.toLocaleString('fa-IR') ?? '۷٬۰۰۰'})`
+    );
     try {
       const result = await loadCourseBundle(activeProfile.id);
       wordCount = result.importedCount;
@@ -469,6 +478,7 @@ export async function bootstrapDatabase(now = new Date()): Promise<{
     await db.sessions.bulkPut(expired);
   }
 
+  onProgress?.(94, 'چینش صفحهٔ امروز');
   return { settings, wordCount };
 }
 
