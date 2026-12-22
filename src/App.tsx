@@ -12,6 +12,7 @@ import {
   bootstrapDatabase,
   getHydratedWord,
   getResumableSession,
+  loadCourseBundle,
   saveProgressAndEvent,
   saveSessionAtomic,
   updateSettings,
@@ -237,11 +238,33 @@ export default function App() {
 
   const handleSwitchCourse = async (courseId: string) => {
     if (!settings) return;
+    const targetProfile = getCourseProfile(courseId);
+    const existingCount = await db.words.where('course_id').equals(courseId).count();
+    const existingCourse = await db.courses.get(courseId);
+    const needsDownload =
+      existingCount === 0 ||
+      (Boolean(targetProfile.bundledVersion) &&
+        existingCourse?.content_version !== targetProfile.bundledVersion);
+
+    if (needsDownload && targetProfile.bundled) {
+      triggerToast(`در حال بارگذاری بستهٔ «${targetProfile.nativeName}» (${toFaDigits(targetProfile.bundledWordCount ?? 7000)} واژه)...`);
+      try {
+        await loadCourseBundle(courseId);
+      } catch (err) {
+        triggerToast(
+          err instanceof Error
+            ? err.message
+            : 'خطا در دانلود بستهٔ زبان. اینترنت خود را بررسی کنید.'
+        );
+        return;
+      }
+    }
+
     const next = await updateSettings({ current_course_id: courseId, current_season_id: 1 });
     setSettings(next);
     setActiveSession(null);
     await loadAllState();
-    triggerToast(`دوره به «${getCourseProfile(courseId).titleFa}» تغییر کرد.`);
+    triggerToast(`دوره به «${targetProfile.titleFa}» تغییر کرد.`);
   };
 
   const handleChangeQuietMode = async (q: QuietMode) => {

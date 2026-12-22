@@ -3,10 +3,13 @@ import {
   Bell,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Download,
   Globe,
   Layers,
+  LogOut,
   Moon,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -27,12 +30,21 @@ import {
 import {
   COURSE_REGISTRY,
   CourseProfile,
+  getCourseDataPaths,
   getCourseProfile,
   resolveCourseLangTag,
 } from '../../domain/courses';
 import { LexiconSearchIndex, searchLexicon } from '../../domain/lexiconIndex';
 import { playPronunciation } from '../../services/audio';
-import { isSupabaseConfigured } from '../../services/supabase';
+import {
+  CloudUser,
+  clearCloudSession,
+  getLastCloudSyncedAt,
+  getStoredCloudUser,
+  loginCloudAccount,
+  registerCloudAccount,
+  syncWithCloudflare,
+} from '../../services/cloudflareSync';
 import {
   AccentLocale,
   CourseRecord,
@@ -101,6 +113,14 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
   const [offlinePercent, setOfflinePercent] = useState(0);
   const [offlineBusy, setOfflineBusy] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(() => getStoredCloudUser());
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => getLastCloudSyncedAt());
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [cloudEmail, setCloudEmail] = useState('');
+  const [cloudPassword, setCloudPassword] = useState('');
+  const [cloudName, setCloudName] = useState('');
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
 
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const contentInputRef = useRef<HTMLInputElement | null>(null);
@@ -185,18 +205,19 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
     setOfflinePercent(15);
     try {
       const cache = 'caches' in window ? await caches.open('joy-offline-pack-v1') : null;
+      const coursePaths = getCourseDataPaths(activeCourse.id);
       const targets = [
-        '/data/words-index.json',
+        coursePaths.indexUrl,
         '/icon.svg',
         '/pwa-192x192.png',
         '/pwa-512x512.png',
       ];
       try {
-        const idxRes = await fetch('/data/words-index.json');
+        const idxRes = await fetch(coursePaths.indexUrl);
         if (idxRes.ok) {
           const idxJson = (await idxRes.json()) as { packs?: Record<string, string> };
           for (const rel of Object.values(idxJson.packs ?? {})) {
-            targets.push(`/data/${rel}`);
+            targets.push(coursePaths.packUrl(rel));
           }
         }
       } catch {
@@ -546,11 +567,15 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-en text-[11px] font-black">{profile.codeBadge}</span>
-                      {isCurrent && (
+                      {isCurrent ? (
                         <span className="text-[9px] font-bold text-emerald-600 dark:text-emerald-300">
                           فعال
                         </span>
-                      )}
+                      ) : profile.bundledWordCount ? (
+                        <span className="text-[9px] font-bold text-violet-600 dark:text-violet-300">
+                          {toFaDigits(profile.bundledWordCount)} واژه
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-xs font-extrabold mt-1 truncate">{profile.nativeName}</p>
                     <p className="text-[10px] opacity-75 truncate">{c.title_fa}</p>
@@ -770,8 +795,189 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
 
             <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
               وضعیت همگام‌سازی ابری:{' '}
-              {isSupabaseConfigured ? 'متصل به Supabase' : 'حالت کاملاً آفلاین محلی (IndexedDB)'}
+              {cloudUser ? `متصل به کلادفلر (${cloudUser.email})` : 'حالت آفلاین محلی (IndexedDB)'}
             </p>
+          </section>
+
+          {/* Cloudflare Account & D1 Sync */}
+          <section className="joy-card rounded-[26px] p-4 space-y-3 lg:col-span-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-sky-400" />
+                <h3 className="text-xs font-extrabold">حساب کاربری و اتصال به کلادفلر</h3>
+              </div>
+              {cloudUser && lastSyncedAt && (
+                <span className="text-[10px] font-bold text-zinc-500 dark:text-zinc-400">
+                  آخرین همگام‌سازی: {new Date(lastSyncedAt).toLocaleString('fa-IR')}
+                </span>
+              )}
+            </div>
+
+            {cloudUser ? (
+              <div className="space-y-3">
+                <div className="rounded-2xl px-3.5 py-2.5 bg-sky-500/10 border border-sky-400/20 flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <p className="text-xs font-extrabold text-zinc-900 dark:text-white">{cloudUser.name}</p>
+                    <p className="font-en text-[11px] text-zinc-600 dark:text-zinc-300">{cloudUser.email}</p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                    متصل به Cloudflare D1
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={cloudBusy}
+                    onClick={async () => {
+                      setCloudBusy(true);
+                      setCloudError(null);
+                      try {
+                        const res = await syncWithCloudflare();
+                        setLastSyncedAt(res.syncedAt);
+                        onDataChanged();
+                        onTriggerToast(
+                          `همگام‌سازی انجام شد (${toFaDigits(res.progressCount)} واژه).`
+                        );
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : 'خطا در همگام‌سازی.';
+                        setCloudError(msg);
+                        if (!getStoredCloudUser()) setCloudUser(null);
+                        onTriggerToast(msg);
+                      } finally {
+                        setCloudBusy(false);
+                      }
+                    }}
+                    className="flex-1 min-w-[160px] py-2.5 px-3 rounded-2xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 active:scale-95 transition disabled:opacity-50 bg-sky-600 text-white"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
+                    <span>{cloudBusy ? 'در حال همگام‌سازی...' : 'همگام‌سازی با کلادفلر'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cloudBusy}
+                    onClick={() => {
+                      clearCloudSession();
+                      setCloudUser(null);
+                      setLastSyncedAt(null);
+                      setCloudError(null);
+                      onTriggerToast('از حساب کلادفلر خارج شدید (داده‌های محلی حفظ شدند).');
+                    }}
+                    className="px-3.5 py-2.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition bg-zinc-100 text-zinc-700 dark:bg-white/10 dark:text-zinc-200"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>خروج</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setCloudBusy(true);
+                  setCloudError(null);
+                  try {
+                    const user =
+                      authMode === 'register'
+                        ? await registerCloudAccount(cloudEmail, cloudPassword, cloudName)
+                        : await loginCloudAccount(cloudEmail, cloudPassword);
+                    setCloudUser(user);
+                    setCloudPassword('');
+                    const syncRes = await syncWithCloudflare();
+                    setLastSyncedAt(syncRes.syncedAt);
+                    onDataChanged();
+                    onTriggerToast(
+                      authMode === 'register'
+                        ? 'حساب کلادفلر ساخته و داده‌ها ذخیره شدند!'
+                        : 'ورود و همگام‌سازی با کلادفلر انجام شد!'
+                    );
+                  } catch (err) {
+                    setCloudError(err instanceof Error ? err.message : 'خطا در اتصال به کلادفلر.');
+                  } finally {
+                    setCloudBusy(false);
+                  }
+                }}
+                className="space-y-2.5"
+              >
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-zinc-100 dark:bg-white/[0.06]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('login');
+                      setCloudError(null);
+                    }}
+                    className={`py-1.5 rounded-xl text-[11px] font-bold transition ${
+                      authMode === 'login'
+                        ? 'bg-white text-zinc-900 shadow-sm dark:bg-white/15 dark:text-white'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    ورود به حساب
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('register');
+                      setCloudError(null);
+                    }}
+                    className={`py-1.5 rounded-xl text-[11px] font-bold transition ${
+                      authMode === 'register'
+                        ? 'bg-white text-zinc-900 shadow-sm dark:bg-white/15 dark:text-white'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    ساخت حساب جدید
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {authMode === 'register' && (
+                    <input
+                      type="text"
+                      value={cloudName}
+                      onChange={(e) => setCloudName(e.target.value)}
+                      placeholder="نام (اختیاری)"
+                      className="rounded-xl px-3 py-2 text-xs outline-none border bg-zinc-50 border-zinc-200 text-zinc-900 dark:bg-white/[0.06] dark:border-white/10 dark:text-white sm:col-span-2"
+                    />
+                  )}
+                  <input
+                    type="email"
+                    required
+                    dir="ltr"
+                    value={cloudEmail}
+                    onChange={(e) => setCloudEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="font-en rounded-xl px-3 py-2 text-xs outline-none border bg-zinc-50 border-zinc-200 text-zinc-900 dark:bg-white/[0.06] dark:border-white/10 dark:text-white"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    dir="ltr"
+                    value={cloudPassword}
+                    onChange={(e) => setCloudPassword(e.target.value)}
+                    placeholder="رمز عبور (حداقل ۶ کاراکتر)"
+                    className="rounded-xl px-3 py-2 text-xs outline-none border bg-zinc-50 border-zinc-200 text-zinc-900 dark:bg-white/[0.06] dark:border-white/10 dark:text-white"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={cloudBusy}
+                  className="w-full py-2.5 rounded-2xl text-xs font-extrabold active:scale-95 transition disabled:opacity-50 bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
+                >
+                  {cloudBusy
+                    ? 'در حال اتصال...'
+                    : authMode === 'register'
+                    ? 'ثبت‌نام و ذخیره در کلادفلر'
+                    : 'ورود و همگام‌سازی با کلادفلر'}
+                </button>
+              </form>
+            )}
+
+            {cloudError && (
+              <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">{cloudError}</p>
+            )}
           </section>
 
           {/* Content Filter & Advanced Settings */}

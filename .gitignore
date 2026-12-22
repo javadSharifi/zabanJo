@@ -1,4 +1,7 @@
 node_modules/
+cloudflare-worker/node_modules/
+.wrangler/
+cloudflare-worker/.wrangler/
 build/
 dist/
 coverage/

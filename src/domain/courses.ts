@@ -25,6 +25,10 @@ export interface CourseProfile {
   idOffset: number;
   /** Whether a starter bundle is expected in /public/data by default */
   bundled: boolean;
+  /** Bundled compact v4 content version for automatic offline-safe upgrade */
+  bundledVersion?: string;
+  /** Total word count in the bundled compact v4 pack (for display before lazy load) */
+  bundledWordCount?: number;
 }
 
 export const COURSE_REGISTRY: CourseProfile[] = [
@@ -43,6 +47,26 @@ export const COURSE_REGISTRY: CourseProfile[] = [
     supportsLocalExampleTts: true,
     idOffset: 0,
     bundled: true,
+    bundledVersion: '2026-12-22',
+    bundledWordCount: 7000,
+  },
+  {
+    id: 'it-fa',
+    sourceLanguage: 'it',
+    targetLanguage: 'fa',
+    codeBadge: 'IT',
+    titleFa: 'ایتالیایی روزمره برای فارسی‌زبانان',
+    nativeName: 'Italiano',
+    textDirection: 'ltr',
+    ttsLocalePrimary: 'it-IT',
+    ttsLocaleSecondary: 'it-IT',
+    accentLabels: { primary: 'ایتالیا (IT)', secondary: 'ایتالیا (IT)' },
+    dataDir: '/data/courses/it-fa',
+    supportsLocalExampleTts: false,
+    idOffset: 600_000,
+    bundled: true,
+    bundledVersion: 'it-fa-v4-1',
+    bundledWordCount: 7000,
   },
   {
     id: 'de-fa',

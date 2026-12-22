@@ -9,7 +9,10 @@
     "start": "NODE_ENV=production node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "typecheck:worker": "npm --prefix cloudflare-worker run typecheck",
+    "deploy:worker": "npm --prefix cloudflare-worker run deploy",
+    "deploy:pages": "npm run build && npx wrangler pages deploy dist --project-name zabanjo-app --branch main"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

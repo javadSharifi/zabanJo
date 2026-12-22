@@ -7,6 +7,7 @@ import {
 } from '../domain/compactFormat';
 import { validateAndMapWordsFileV3 } from '../domain/contentMapper';
 import {
+  COURSE_REGISTRY,
   DEFAULT_COURSE_ID,
   getCourseDataPaths,
   getCourseIdOffset,
@@ -359,51 +360,69 @@ export async function bootstrapDatabase(now = new Date()): Promise<{
     }
   );
 
-  // Import compact v4 index + ALL level packs on first launch (with fallback to v3 enriched JSON)
-  let wordCount = await db.words.count();
-  if (wordCount === 0) {
-    const idxRes = await fetch('/data/words-index.json');
-    if (idxRes.ok) {
-      const indexJson = (await idxRes.json()) as CompactWordsIndexFile;
-      const packUrls = Object.values(indexJson.packs || {});
-      const packEntries = await Promise.all(
-        packUrls.map(async (rel) => ({ rel, pack: await fetchPackWithRetry(rel, 1) }))
-      );
-      const validPacks = packEntries
-        .map((e) => e.pack)
-        .filter((p): p is CompactWordPackFile => p !== null);
-      const missingRels = packEntries.filter((e) => e.pack === null).map((e) => e.rel);
-      writePendingPacks(missingRels);
+  // Register all bundled courses (e.g. English & Italian) so they appear immediately in the switcher
+  for (const profile of COURSE_REGISTRY) {
+    if (!profile.bundled) continue;
+    const existingCourse = await db.courses.get(profile.id);
+    if (!existingCourse) {
+      await db.courses.put({
+        id: profile.id,
+        source_language: profile.sourceLanguage,
+        target_language: profile.targetLanguage,
+        title_fa: profile.titleFa,
+        content_version: 'available',
+      });
+    }
+  }
 
-      const result = await upsertContentJson(indexJson, validPacks);
+  // Ensure the active course has its latest bundled compact v4 pack loaded (upgrades old starter packs safely)
+  const activeProfile = getCourseProfile(settings.current_course_id || DEFAULT_COURSE_ID);
+  const existingActiveCourse = await db.courses.get(activeProfile.id);
+  const activeWordCount = await db.words.where('course_id').equals(activeProfile.id).count();
+  const needsActiveBundle =
+    activeWordCount === 0 ||
+    (Boolean(activeProfile.bundledVersion) &&
+      existingActiveCourse?.content_version !== activeProfile.bundledVersion);
+
+  let wordCount = activeWordCount;
+  if (needsActiveBundle && activeProfile.bundled) {
+    try {
+      const result = await loadCourseBundle(activeProfile.id);
       wordCount = result.importedCount;
-    } else {
-      const response = await fetch('/data/language_words_2000_enriched_v3.json');
-      if (!response.ok) {
-        throw new Error('فایل واژگان اولیه یافت نشد.');
+      writePendingPacks(result.missingRels);
+    } catch {
+      // Fallback only if starter en-fa index cannot be fetched on an empty database
+      if (activeWordCount === 0 && activeProfile.id === DEFAULT_COURSE_ID) {
+        const response = await fetch('/data/language_words_2000_enriched_v3.json');
+        if (!response.ok) {
+          throw new Error('فایل واژگان اولیه یافت نشد.');
+        }
+        const json = (await response.json()) as RawWordsFileV3;
+        const result = await upsertContentJson(json);
+        wordCount = result.importedCount;
       }
-      const json = (await response.json()) as RawWordsFileV3;
-      const result = await upsertContentJson(json);
-      wordCount = result.importedCount;
     }
 
-    // Seed 4 gentle starter familiar words so the Day-1 3-second warmup feels encouraging
-    const seedWarmups = [1, 2, 3, 4];
-    const yesterday = new Date(now.getTime() - 86400000).toISOString();
-    const tomorrow = new Date(now.getTime() + 86400000 * 3).toISOString();
-    const initialProgresses: UserWordProgress[] = seedWarmups.map((id) => ({
-      ...createInitialProgress(id),
-      status: 'review',
-      stability: 4.5,
-      reps: 2,
-      recognition_score: 75,
-      production_score: 40,
-      listening_score: 55,
-      weakest_skill: 'production',
-      last_review_at: yesterday,
-      due_at: tomorrow,
-    }));
-    await db.user_word_progress.bulkPut(initialProgresses);
+    // Seed 4 gentle starter familiar words ONLY on a brand-new install with no progress
+    const progressCount = await db.user_word_progress.count();
+    if (progressCount === 0 && activeProfile.id === DEFAULT_COURSE_ID) {
+      const seedWarmups = [1, 2, 3, 4];
+      const yesterday = new Date(now.getTime() - 86400000).toISOString();
+      const tomorrow = new Date(now.getTime() + 86400000 * 3).toISOString();
+      const initialProgresses: UserWordProgress[] = seedWarmups.map((id) => ({
+        ...createInitialProgress(id),
+        status: 'review',
+        stability: 4.5,
+        reps: 2,
+        recognition_score: 75,
+        production_score: 40,
+        listening_score: 55,
+        weakest_skill: 'production',
+        last_review_at: yesterday,
+        due_at: tomorrow,
+      }));
+      await db.user_word_progress.bulkPut(initialProgresses);
+    }
   } else {
     // Auto-heal any level pack that failed transiently during an earlier launch
     const pendingRels = readPendingPacks();
