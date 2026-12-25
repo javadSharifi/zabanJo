@@ -2,6 +2,19 @@ export type LanguageCode = 'en' | 'fa';
 export type EnergyMode = 'tired' | 'normal' | 'energetic';
 export type QuietMode = 'normal' | 'quiet' | 'silent';
 export type AccentLocale = 'us' | 'uk';
+export type VoiceEngineId = 'device' | 'kitten-nano';
+export type EnglishKittenVoiceId =
+  | 'eleanor'
+  | 'martha'
+  | 'serena'
+  | 'iris'
+  | 'grace'
+  | 'edith'
+  | 'otis'
+  | 'vincent'
+  | 'max'
+  | 'danny';
+export type ItalianVoiceId = 'francesca' | 'alessandro' | 'giorgio' | 'davide';
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type FsrsRating = 1 | 2 | 3 | 4;
 export type SkillType = 'recognition' | 'production' | 'listening';
@@ -212,6 +225,11 @@ export interface SavedPhrase {
   status: 'active' | 'archived';
   created_at: string;
   last_practiced_at: string | null;
+  leitner_box?: 1 | 2 | 3 | 4 | 5;
+  due_at?: string | null;
+  reps?: number;
+  lapses?: number;
+  last_result?: 'correct' | 'wrong' | null;
 }
 
 export interface SeasonRecord {
@@ -367,11 +385,16 @@ export interface UserSettings {
   interest_topic: string;
   preferred_time_fa: string;
   onboarding_done: boolean;
+  display_name?: string;
   current_course_id?: string;
+  voice_engine?: VoiceEngineId;
+  english_voice?: EnglishKittenVoiceId;
+  italian_voice?: ItalianVoiceId;
   current_season_id: number;
   season_start_day: string;
   content_version: string;
   last_sync_at: string | null;
+  updated_at?: string;
   last_active_learning_day: string | null;
   last_soft_reschedule_day: string | null;
   return_days_count: number;

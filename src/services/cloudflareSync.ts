@@ -32,15 +32,25 @@ export interface CloudSyncSnapshot {
   mission_attempts: MissionAttemptRecord[];
 }
 
+function isAllowedApiUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'https:') return true;
+    return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
+  } catch {
+    return false;
+  }
+}
+
 export function getCloudApiBaseUrl(): string {
   try {
     const custom = (localStorage.getItem(CF_API_URL_KEY) || '').trim().replace(/\/+$/, '');
-    if (custom && /^https?:\/\//i.test(custom)) return custom;
+    if (custom && isAllowedApiUrl(custom)) return custom;
   } catch {
     // ignore storage errors
   }
   const envUrl = (import.meta.env.VITE_CLOUDFLARE_API_URL as string | undefined)?.trim().replace(/\/+$/, '');
-  if (envUrl && /^https?:\/\//i.test(envUrl)) return envUrl;
+  if (envUrl && isAllowedApiUrl(envUrl)) return envUrl;
   // Default: same-origin /api/* (proxied by Pages Functions functions/api/[[path]].ts)
   return '';
 }
@@ -208,8 +218,12 @@ async function mergeSnapshotIntoDb(snapshot: CloudSyncSnapshot): Promise<{
             last_sync_at: snapshot.synced_at,
           });
         } else {
+          const remoteTs = toMs(remote.updated_at ?? remote.last_sync_at);
+          const localTs = toMs(local.updated_at ?? local.last_sync_at);
+          const useRemote = remoteTs >= localTs && (remoteTs > 0 || localTs === 0);
           await db.user_settings.put({
-            ...local,
+            ...(useRemote ? { ...local, ...remote } : local),
+            id: 'default',
             active_days: mergedDays,
             return_days_count: Math.max(local.return_days_count || 0, remote.return_days_count || 0),
             last_sync_at: snapshot.synced_at,
@@ -291,21 +305,33 @@ async function mergeSnapshotIntoDb(snapshot: CloudSyncSnapshot): Promise<{
   };
 }
 
-export async function syncWithCloudflare(): Promise<{
+export async function syncWithCloudflare(options?: {
+  pullFirst?: boolean;
+}): Promise<{
   syncedAt: string;
   progressCount: number;
   notesCount: number;
   eventsCount: number;
 }> {
-  const [settings, progress, notes, events, phrases, sessions, missions] = await Promise.all([
-    db.user_settings.toArray(),
-    db.user_word_progress.toArray(),
-    db.user_word_notes.toArray(),
-    db.review_events.toArray(),
-    db.saved_phrases.toArray(),
-    db.sessions.toArray(),
-    db.mission_attempts.toArray(),
-  ]);
+  if (options?.pullFirst) {
+    const remoteFirst = await apiRequest<CloudSyncSnapshot>('/api/sync', {
+      method: 'GET',
+      auth: true,
+    });
+    await mergeSnapshotIntoDb(remoteFirst);
+  }
+
+  const [settings, progress, notes, events, phrases, sessions, missions, queueKeys] =
+    await Promise.all([
+      db.user_settings.toArray(),
+      db.user_word_progress.toArray(),
+      db.user_word_notes.toArray(),
+      db.review_events.toArray(),
+      db.saved_phrases.toArray(),
+      db.sessions.toArray(),
+      db.mission_attempts.toArray(),
+      db.sync_queue.toCollection().primaryKeys(),
+    ]);
 
   const snapshot = await apiRequest<CloudSyncSnapshot>('/api/sync', {
     method: 'POST',
@@ -322,7 +348,9 @@ export async function syncWithCloudflare(): Promise<{
   });
 
   const merged = await mergeSnapshotIntoDb(snapshot);
-  await db.sync_queue.clear();
+  if (queueKeys.length > 0) {
+    await db.sync_queue.bulkDelete(queueKeys);
+  }
   saveLastSynced(snapshot.synced_at);
 
   return {

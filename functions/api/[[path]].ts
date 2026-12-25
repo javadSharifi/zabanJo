@@ -1,9 +1,15 @@
 // Proxy /api/* to the Worker so the app only needs one origin (works where *.workers.dev is blocked).
-const UPSTREAM = 'https://zabanjo-api.mohammadjavadsharifi98.workers.dev';
+const DEFAULT_UPSTREAM = 'https://zabanjo-api.mohammadjavadsharifi98.workers.dev';
 const MAX_PROXY_BODY_BYTES = 6 * 1024 * 1024;
 const PROXY_TIMEOUT_MS = 25_000;
 
-export const onRequest = async ({ request }: { request: Request }): Promise<Response> => {
+export const onRequest = async ({
+  request,
+  env,
+}: {
+  request: Request;
+  env?: { WORKER_URL?: string };
+}): Promise<Response> => {
   const url = new URL(request.url);
   const contentLength = request.headers.get('Content-Length');
   if (contentLength !== null && Number(contentLength) > MAX_PROXY_BODY_BYTES) {
@@ -16,7 +22,8 @@ export const onRequest = async ({ request }: { request: Request }): Promise<Resp
     });
   }
 
-  const target = UPSTREAM + url.pathname + url.search;
+  const upstream = (env?.WORKER_URL || DEFAULT_UPSTREAM).trim().replace(/\/+$/, '');
+  const target = upstream + url.pathname + url.search;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
 
@@ -42,9 +49,13 @@ export const onRequest = async ({ request }: { request: Request }): Promise<Resp
     });
 
     const outHeaders = new Headers(res.headers);
-    const isCacheable = url.pathname === '/api/pronounce' || url.pathname === '/api/health';
-    if (!outHeaders.has('Cache-Control') && !isCacheable) {
+    outHeaders.delete('content-encoding');
+    outHeaders.delete('content-length');
+    const isCacheable = url.pathname === '/api/pronounce';
+    if (!isCacheable) {
       outHeaders.set('Cache-Control', 'no-store');
+    } else if (!outHeaders.has('Cache-Control')) {
+      outHeaders.set('Cache-Control', 'public, max-age=604800');
     }
     return new Response(res.body, {
       status: res.status,

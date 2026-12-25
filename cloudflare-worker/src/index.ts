@@ -22,6 +22,7 @@ const LIMITS = {
   register: { max: 5, windowMs: 60 * 60_000 },
   login: { max: 20, windowMs: 10 * 60_000 },
   sync: { max: 120, windowMs: 60 * 60_000 },
+  pronounce: { max: 120, windowMs: 10 * 60_000 },
 } as const;
 
 type LimitName = keyof typeof LIMITS;
@@ -254,6 +255,7 @@ async function fetchTtsChunk(chunk: string, langTag: string): Promise<Uint8Array
 
 async function handlePronounce(
   request: Request,
+  env: Env,
   url: URL,
   corsHeaders: Record<string, string>
 ): Promise<Response> {
@@ -274,17 +276,37 @@ async function handlePronounce(
     ? 'en-GB'
     : 'en-US';
 
-  const cache = (caches as unknown as { default: Cache }).default;
+  const cache = (caches as unknown as { default?: Cache }).default;
   const cacheUrl = new URL('https://cache.zabanjo.internal/pronounce');
   cacheUrl.searchParams.set('lang', langTag);
   cacheUrl.searchParams.set('text', rawText);
   const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
 
-  const cached = await cache.match(cacheKey);
-  if (cached) {
-    const outHeaders = new Headers(cached.headers);
-    for (const [k, v] of Object.entries(corsHeaders)) outHeaders.set(k, v);
-    return new Response(cached.body, { status: 200, headers: outHeaders });
+  if (cache) {
+    try {
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        const outHeaders = new Headers(cached.headers);
+        for (const [k, v] of Object.entries(corsHeaders)) outHeaders.set(k, v);
+        return new Response(cached.body, { status: 200, headers: outHeaders });
+      }
+    } catch {
+      // continue without edge cache
+    }
+  }
+
+  const limit = await allowRateLimit(env, 'pronounce', clientIp(request)).catch(() => ({
+    ok: true as const,
+  }));
+  if (!limit.ok) {
+    return new Response(JSON.stringify({ error: 'Too many pronunciation requests' }), {
+      status: 429,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Retry-After': String(limit.retryAfter),
+        ...corsHeaders,
+      },
+    });
   }
 
   const chunks = splitTextChunks(rawText);
@@ -318,7 +340,9 @@ async function handlePronounce(
     },
   });
 
-  await cache.put(cacheKey, responseToCache.clone()).catch(() => {});
+  if (cache) {
+    await cache.put(cacheKey, responseToCache.clone()).catch(() => {});
+  }
 
   const outHeaders = new Headers(responseToCache.headers);
   for (const [k, v] of Object.entries(corsHeaders)) outHeaders.set(k, v);
@@ -414,11 +438,11 @@ export default {
     }
 
     if (method === 'GET' && url.pathname === '/api/health') {
-      return makeJson({ ok: true, provider: 'cloudflare-worker', service: 'zabanjo-api' });
+      return makeJson({ ok: true, provider: 'cloudflare-worker', service: 'zabanjo-api' }, 200, true);
     }
 
     if (method === 'GET' && url.pathname === '/api/pronounce') {
-      return handlePronounce(request, url, corsHeaders);
+      return handlePronounce(request, env, url, corsHeaders);
     }
 
     const secret = resolveJwtSecret(env, url);
@@ -627,8 +651,8 @@ export default {
           const jsonStr = serializeBounded(settings);
           if (jsonStr) {
             const ts = parseEpochMs(
-              settings.updated_at ?? settings.last_sync_at ?? settings.last_active_learning_day,
-              now
+              settings.updated_at ?? settings.last_sync_at,
+              0
             );
             stmts.push(
               env.DB.prepare(

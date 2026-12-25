@@ -1,29 +1,105 @@
-import { AccentLocale, QuietMode, WordPronunciationRecord } from '../types';
+import { normalizeItalianForTts } from '../domain/italianTextNormalizer';
+import { normalizeTextForTts } from '../domain/ttsTextNormalizer';
+import {
+  DEFAULT_ENGLISH_KITTEN_VOICE,
+  DEFAULT_ITALIAN_VOICE,
+} from '../domain/voiceEngines';
+import {
+  ensureKittenLangReady,
+  isKittenLangReady,
+  synthesizeKittenWav,
+} from './tts/kittenNanoEngine';
+import {
+  AccentLocale,
+  EnglishKittenVoiceId,
+  ItalianVoiceId,
+  QuietMode,
+  VoiceEngineId,
+  WordPronunciationRecord,
+} from '../types';
+
+export { normalizeTextForTts };
 
 let currentAudio: HTMLAudioElement | null = null;
+let currentBlobUrlToRevoke: string | null = null;
 let audioCtx: AudioContext | null = null;
 let cachedVoices: SpeechSynthesisVoice[] = [];
 let voicesInitialized = false;
 let activeUtterance: SpeechSynthesisUtterance | null = null;
+let activePlaybackSeq = 0;
 
 // Cache verified playable object URLs so playback is instant and never drops mobile gesture tokens
 const verifiedBlobCache = new Map<string, string>();
 const failedUrlCache = new Set<string>();
 const pendingProbes = new Map<string, Promise<string | null>>();
 
-// Active language audio defaults (synced from App when user switches courses)
+// Active language audio defaults (synced from App when user switches courses or settings)
 let activeAudioCourse = {
   langTagPrimary: 'en-US',
   langTagSecondary: 'en-GB',
   supportsLocalExampleTts: true,
+  voiceEngine: 'device' as VoiceEngineId,
+  englishVoice: DEFAULT_ENGLISH_KITTEN_VOICE as EnglishKittenVoiceId,
+  italianVoice: DEFAULT_ITALIAN_VOICE as ItalianVoiceId,
 };
 
 export function setActiveAudioCourse(config: {
   langTagPrimary: string;
   langTagSecondary: string;
   supportsLocalExampleTts: boolean;
+  voiceEngine?: VoiceEngineId;
+  englishVoice?: EnglishKittenVoiceId;
+  italianVoice?: ItalianVoiceId;
 }): void {
-  activeAudioCourse = config;
+  activeAudioCourse = {
+    ...activeAudioCourse,
+    ...config,
+    voiceEngine: config.voiceEngine ?? activeAudioCourse.voiceEngine,
+    englishVoice: config.englishVoice ?? activeAudioCourse.englishVoice,
+    italianVoice: config.italianVoice ?? activeAudioCourse.italianVoice,
+  };
+  // Lazily download Kitten Nano ONLY when user explicitly chose kitten-nano engine
+  if (activeAudioCourse.voiceEngine === 'kitten-nano') {
+    const base = config.langTagPrimary.toLowerCase().split('-')[0];
+    if (base === 'it' || base === 'en') {
+      void ensureKittenLangReady(base);
+    }
+  }
+}
+
+export function setItalianVoicePreference(voice: ItalianVoiceId): void {
+  activeAudioCourse = { ...activeAudioCourse, italianVoice: voice };
+}
+
+export function stopActivePlayback(): void {
+  activePlaybackSeq += 1;
+  if (currentAudio) {
+    try {
+      currentAudio.pause();
+      currentAudio.src = '';
+    } catch {
+      // ignore
+    }
+    currentAudio = null;
+  }
+  if (currentBlobUrlToRevoke) {
+    try {
+      URL.revokeObjectURL(currentBlobUrlToRevoke);
+    } catch {
+      // ignore
+    }
+    currentBlobUrlToRevoke = null;
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // ignore
+    }
+  }
+  activeUtterance = null;
 }
 
 function buildApiPronounceUrl(text: string, locale: AccentLocale, langTag?: string): string {
@@ -147,11 +223,17 @@ export async function preloadWordAudio(
     uk: WordPronunciationRecord | null;
   },
   text?: string,
-  preferredLocale: AccentLocale = 'us'
+  preferredLocale: AccentLocale = 'us',
+  langTag?: string
 ): Promise<void> {
   if (typeof window === 'undefined') return;
   if (text && navigator.onLine !== false) {
-    void probeAndCacheAudioUrl(buildApiPronounceUrl(text, preferredLocale));
+    const resolvedLang =
+      langTag ||
+      (preferredLocale === 'uk'
+        ? activeAudioCourse.langTagSecondary
+        : activeAudioCourse.langTagPrimary);
+    void probeAndCacheAudioUrl(buildApiPronounceUrl(text, preferredLocale, resolvedLang));
   }
   if (!pronunciations) return;
   const urls = [pronunciations.us?.audio_url, pronunciations.uk?.audio_url].filter(
@@ -278,46 +360,83 @@ export function speakWithDeviceTts(
   });
 }
 
-/**
- * Normalizes English text strictly for TTS synthesis while keeping display text untouched.
- * Expands common abbreviations and clock formats that small TTS models often misread.
- */
-export function normalizeTextForTts(text: string): string {
-  return text
-    .replace(/\bDr\./gi, 'Doctor')
-    .replace(/\bMr\./gi, 'Mister')
-    .replace(/\bMrs\./gi, 'Misses')
-    .replace(/\bMs\./gi, 'Miss')
-    .replace(/\bvs\./gi, 'versus')
-    .replace(/\betc\./gi, 'et cetera')
-    .replace(/\be\.g\./gi, 'for example')
-    .replace(/\bi\.e\./gi, 'that is')
-    .replace(/\b(\d{1,2}):(\d{2})\b/g, (_m, h: string, mm: string) =>
-      mm === '00' ? `${h} o'clock` : `${h} ${mm}`
-    )
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+// normalizeTextForTts is re-exported from '../domain/ttsTextNormalizer' above.
 
 const AUDIO_START_TIMEOUT_MS = 3000;
 
-function playAudioElementSync(srcUrl: string): Promise<boolean> {
+function playAudioElementSync(
+  srcUrl: string,
+  opts?: { revokeOnDone?: boolean; expectedSeq?: number }
+): Promise<boolean> {
   return new Promise((resolve) => {
+    if (opts?.expectedSeq !== undefined && opts.expectedSeq !== activePlaybackSeq) {
+      if (opts.revokeOnDone) {
+        try {
+          URL.revokeObjectURL(srcUrl);
+        } catch {
+          // ignore
+        }
+      }
+      resolve(false);
+      return;
+    }
+
     try {
       if (currentAudio) {
-        currentAudio.pause();
+        try {
+          currentAudio.pause();
+          currentAudio.src = '';
+        } catch {
+          // ignore
+        }
         currentAudio = null;
       }
+      if (currentBlobUrlToRevoke) {
+        try {
+          URL.revokeObjectURL(currentBlobUrlToRevoke);
+        } catch {
+          // ignore
+        }
+        currentBlobUrlToRevoke = null;
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+          }
+        } catch {
+          // ignore
+        }
+      }
+
       const audio = new Audio(srcUrl);
       audio.preload = 'auto';
       currentAudio = audio;
+      if (opts?.revokeOnDone) {
+        currentBlobUrlToRevoke = srcUrl;
+      }
+
       let settled = false;
       const done = (ok: boolean) => {
         if (!settled) {
           settled = true;
+          if (currentAudio === audio) {
+            currentAudio = null;
+          }
+          if (opts?.revokeOnDone) {
+            try {
+              URL.revokeObjectURL(srcUrl);
+            } catch {
+              // ignore
+            }
+            if (currentBlobUrlToRevoke === srcUrl) {
+              currentBlobUrlToRevoke = null;
+            }
+          }
           resolve(ok);
         }
       };
+
       audio.onended = () => done(true);
       audio.onerror = () => done(false);
       const p = audio.play();
@@ -330,53 +449,181 @@ function playAudioElementSync(srcUrl: string): Promise<boolean> {
         }
       }, AUDIO_START_TIMEOUT_MS);
     } catch {
+      if (opts?.revokeOnDone) {
+        try {
+          URL.revokeObjectURL(srcUrl);
+        } catch {
+          // ignore
+        }
+      }
       resolve(false);
     }
   });
 }
 
+function resolveExampleLang(
+  langOrQuiet: QuietMode | string | undefined,
+  preferredLocale: AccentLocale,
+  options?: { lang?: string; langTag?: string }
+): { baseLang: string; langTag: string } {
+  const explicit =
+    options?.lang ||
+    options?.langTag ||
+    (langOrQuiet && langOrQuiet !== 'normal' && langOrQuiet !== 'quiet' && langOrQuiet !== 'silent'
+      ? langOrQuiet
+      : undefined);
+
+  if (explicit) {
+    const clean = explicit.trim();
+    const base = clean.toLowerCase().split('-')[0];
+    if (base === 'it') return { baseLang: 'it', langTag: clean.includes('-') ? clean : 'it-IT' };
+    if (base === 'en') {
+      return {
+        baseLang: 'en',
+        langTag: clean.includes('-') ? clean : preferredLocale === 'uk' ? 'en-GB' : 'en-US',
+      };
+    }
+    return { baseLang: base, langTag: clean };
+  }
+
+  const fallbackTag =
+    preferredLocale === 'uk'
+      ? activeAudioCourse.langTagSecondary
+      : activeAudioCourse.langTagPrimary;
+  return { baseLang: fallbackTag.toLowerCase().split('-')[0] || 'en', langTag: fallbackTag };
+}
+
 /**
- * Isolated adapter for sentence/example TTS (designed to plug in `mesm-tts` Heart v2g+
- * rendering a temporary WAV Blob played via <audio> so iOS silent mode does not mute it).
- * Unlocks AudioContext synchronously inside the tap handler before any async work.
+ * Isolated adapter for sentence/example TTS:
+ * - `en` (US only): future `mesm-tts` Heart v2g+ hook -> `/api/pronounce` -> device TTS.
+ *   (`mesm-tts` is never spoken as UK or Italian.)
+ * - `it`: Kitten TTS 2 Nano (int4 ONNX, lazy download + Cache Storage offline, 24 kHz WAV via `<audio>`).
+ *   While downloading (or on any error), plays immediately with device `it-IT` TTS so the button is never silent.
+ *
+ * Also accepts direct `speakExample(text, 'it')` or `speakExample(text, 'en')` calls
+ * as well as existing `(text, quietMode, preferredLocale, options)` callers.
  */
 export async function speakExample(
   text: string,
-  quietMode: QuietMode,
+  langOrQuietMode: QuietMode | string = 'normal',
   preferredLocale: AccentLocale = 'us',
-  options?: { langTag?: string; supportsLocalExampleTts?: boolean }
-): Promise<{ sourceUsed: 'local_tts_model' | 'api' | 'tts' | 'muted' | 'unavailable' }> {
-  if (quietMode === 'silent') {
+  options?: {
+    lang?: string;
+    langTag?: string;
+    quietMode?: QuietMode;
+    supportsLocalExampleTts?: boolean;
+    englishVoice?: EnglishKittenVoiceId;
+    italianVoice?: ItalianVoiceId;
+  }
+): Promise<{
+  sourceUsed: 'local_tts_model' | 'api' | 'tts' | 'muted' | 'unavailable';
+  synthTimeMs?: number;
+  durationSec?: number;
+}> {
+  const effectiveQuiet: QuietMode =
+    options?.quietMode ??
+    (langOrQuietMode === 'normal' || langOrQuietMode === 'quiet' || langOrQuietMode === 'silent'
+      ? langOrQuietMode
+      : 'normal');
+
+  if (effectiveQuiet === 'silent') {
     return { sourceUsed: 'muted' };
   }
 
-  // Synchronously unlock AudioContext on tap before any async WASM/network work (iOS Safari)
+  // Interrupt any previous audio immediately (no concurrent overlapping playback)
+  stopActivePlayback();
+  const seq = activePlaybackSeq;
+
+  // Synchronously unlock AudioContext inside tap handler before any async WASM/network work (iOS Safari)
   getAudioContext();
 
-  const langTag =
-    options?.langTag ||
-    (preferredLocale === 'uk'
-      ? activeAudioCourse.langTagSecondary
-      : activeAudioCourse.langTagPrimary);
-  const isEnglish = langTag.toLowerCase().startsWith('en');
-  const spokenText = isEnglish ? normalizeTextForTts(text) : text.trim();
+  const { baseLang, langTag } = resolveExampleLang(langOrQuietMode, preferredLocale, options);
+  const rawTrimmed = text.trim();
+  if (!rawTrimmed) return { sourceUsed: 'unavailable' };
+
+  // === ITALIAN: Kitten TTS 2 Nano (int4 ONNX) when enabled or already ready ===
+  if (baseLang === 'it') {
+    const normalizedIt = normalizeItalianForTts(rawTrimmed);
+    const voiceId = options?.italianVoice ?? activeAudioCourse.italianVoice ?? DEFAULT_ITALIAN_VOICE;
+    const wantsKitten =
+      activeAudioCourse.voiceEngine === 'kitten-nano' || isKittenLangReady('it');
+
+    if (wantsKitten) {
+      if (isKittenLangReady('it')) {
+        const synth = await synthesizeKittenWav(normalizedIt, 'it', voiceId);
+        if (synth && seq === activePlaybackSeq) {
+          const ok = await playAudioElementSync(synth.wavUrl, {
+            revokeOnDone: true,
+            expectedSeq: seq,
+          });
+          if (ok) {
+            return {
+              sourceUsed: 'local_tts_model',
+              synthTimeMs: synth.synthTimeMs,
+              durationSec: synth.durationSec,
+            };
+          }
+        }
+      } else {
+        // Lazy download in the background while speaking immediately with device it-IT TTS
+        void ensureKittenLangReady('it');
+      }
+    }
+
+    if (seq !== activePlaybackSeq) return { sourceUsed: 'unavailable' };
+    const ttsOk = await speakWithDeviceTts(normalizedIt, 'us', 'it-IT');
+    if (ttsOk) return { sourceUsed: 'tts' };
+    return { sourceUsed: 'unavailable' };
+  }
+
+  // === ENGLISH & OTHER LANGUAGES ===
+  const isEnglish = baseLang === 'en';
+  const spokenText = isEnglish ? normalizeTextForTts(rawTrimmed) : rawTrimmed;
   if (!spokenText) return { sourceUsed: 'unavailable' };
 
-  // 1. Optional mesm-tts Heart v2g+ hook runs ONLY when language supports it (e.g. en-US)
-  //    (return WAV Blob -> playAudioElementSync(objUrl))
-  void (options?.supportsLocalExampleTts ?? activeAudioCourse.supportsLocalExampleTts);
+  // 1. Optional Kitten TTS 2 Nano (English US only; NEVER speaks US voice as UK!)
+  if (
+    isEnglish &&
+    preferredLocale === 'us' &&
+    (activeAudioCourse.voiceEngine === 'kitten-nano' || Boolean(options?.englishVoice))
+  ) {
+    if (isKittenLangReady('en')) {
+      const synth = await synthesizeKittenWav(
+        spokenText,
+        'en',
+        options?.englishVoice ?? activeAudioCourse.englishVoice
+      );
+      if (synth && seq === activePlaybackSeq) {
+        const ok = await playAudioElementSync(synth.wavUrl, {
+          revokeOnDone: true,
+          expectedSeq: seq,
+        });
+        if (ok) {
+          return {
+            sourceUsed: 'local_tts_model',
+            synthTimeMs: synth.synthTimeMs,
+            durationSec: synth.durationSec,
+          };
+        }
+      }
+    } else {
+      void ensureKittenLangReady('en');
+    }
+  }
 
   // 2. Existing same-origin /api/pronounce proxy when online (cached by Service Worker)
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     const apiUrl = buildApiPronounceUrl(spokenText, preferredLocale, langTag);
     const cachedBlob = verifiedBlobCache.get(apiUrl);
     if (cachedBlob) {
-      const ok = await playAudioElementSync(cachedBlob);
+      const ok = await playAudioElementSync(cachedBlob, { expectedSeq: seq });
       if (ok) return { sourceUsed: 'api' };
     }
-    const ok = await playAudioElementSync(apiUrl);
+    const ok = await playAudioElementSync(apiUrl, { expectedSeq: seq });
     if (ok) return { sourceUsed: 'api' };
   }
+
+  if (seq !== activePlaybackSeq) return { sourceUsed: 'unavailable' };
 
   // 3. Device SpeechSynthesis fallback strictly matching target langTag
   const ttsOk = await speakWithDeviceTts(spokenText, preferredLocale, langTag);
@@ -387,9 +634,10 @@ export async function speakExample(
 
 /**
  * Reliable multi-tier pronunciation playback with strict accent & language honesty:
- * - Single-word US/primary: recorded `a` -> /api/pronounce (online) -> device TTS matching langTag
- * - Single-word UK/secondary: recorded `ak` ONLY -> /api/pronounce (online) -> device TTS matching langTag
+ * - Single-word EN US/primary: recorded `a` -> /api/pronounce (online) -> device TTS matching langTag
+ * - Single-word EN UK/secondary: recorded `ak` ONLY -> /api/pronounce (online) -> device TTS matching langTag
  *   (Never plays unspecified or US `a` labeled as UK.)
+ * - Single-word IT: recorded `a` -> /api/pronounce?lang=it-IT -> Kitten Nano -> device `it-IT` TTS
  * - Multi-word examples: routed through speakExample() adapter.
  */
 export async function playPronunciation(params: {
@@ -397,13 +645,22 @@ export async function playPronunciation(params: {
   preferredLocale: AccentLocale;
   langTag?: string;
   supportsLocalExampleTts?: boolean;
+  italianVoice?: ItalianVoiceId;
   pronunciations?: {
     us: WordPronunciationRecord | null;
     uk: WordPronunciationRecord | null;
   };
   quietMode: QuietMode;
 }): Promise<{ sourceUsed: 'local' | 'api' | 'other_locale' | 'tts' | 'muted' | 'unavailable' }> {
-  const { text, preferredLocale, langTag, supportsLocalExampleTts, pronunciations, quietMode } = params;
+  const {
+    text,
+    preferredLocale,
+    langTag,
+    supportsLocalExampleTts,
+    italianVoice,
+    pronunciations,
+    quietMode,
+  } = params;
 
   if (quietMode === 'silent') {
     return { sourceUsed: 'muted' };
@@ -414,37 +671,43 @@ export async function playPronunciation(params: {
     (preferredLocale === 'uk'
       ? activeAudioCourse.langTagSecondary
       : activeAudioCourse.langTagPrimary);
+  const isItalian = resolvedTag.toLowerCase().startsWith('it');
 
   // Multi-word examples/phrases go through the isolated speakExample() adapter
   if (text.trim().includes(' ')) {
     const ex = await speakExample(text, quietMode, preferredLocale, {
       langTag: resolvedTag,
       supportsLocalExampleTts,
+      italianVoice,
     });
     return {
       sourceUsed: ex.sourceUsed === 'local_tts_model' ? 'local' : ex.sourceUsed,
     };
   }
 
+  // Interrupt previous playback immediately
+  stopActivePlayback();
+  const seq = activePlaybackSeq;
+
   // Synchronously unlock AudioContext inside tap handler (iOS Safari)
   getAudioContext();
 
-  const primary = pronunciations?.[preferredLocale] ?? null;
+  const primary = isItalian ? pronunciations?.us ?? null : pronunciations?.[preferredLocale] ?? null;
 
   // 1. Local bundled asset for the exact requested locale
   if (primary?.local_path) {
-    const ok = await playAudioElementSync(primary.local_path);
+    const ok = await playAudioElementSync(primary.local_path, { expectedSeq: seq });
     if (ok) return { sourceUsed: 'local' };
   }
 
-  // 2. Recorded dictionary MP3 URL (strictly `a` for US/primary, `ak` for UK/secondary) with 3s start timeout
+  // 2. Recorded dictionary MP3 URL (strictly `a` for US/IT primary, `ak` for UK) with 3s start timeout
   if (primary?.audio_url) {
     const cachedBlob = verifiedBlobCache.get(primary.audio_url);
     if (cachedBlob) {
-      const ok = await playAudioElementSync(cachedBlob);
+      const ok = await playAudioElementSync(cachedBlob, { expectedSeq: seq });
       if (ok) return { sourceUsed: 'api' };
     } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      const ok = await playAudioElementSync(primary.audio_url);
+      const ok = await playAudioElementSync(primary.audio_url, { expectedSeq: seq });
       if (ok) return { sourceUsed: 'api' };
     }
   }
@@ -453,16 +716,40 @@ export async function playPronunciation(params: {
   const apiUrl = buildApiPronounceUrl(text, preferredLocale, resolvedTag);
   const cachedApiBlob = verifiedBlobCache.get(apiUrl);
   if (cachedApiBlob) {
-    const ok = await playAudioElementSync(cachedApiBlob);
+    const ok = await playAudioElementSync(cachedApiBlob, { expectedSeq: seq });
     if (ok) return { sourceUsed: 'api' };
   }
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    const ok = await playAudioElementSync(apiUrl);
+    const ok = await playAudioElementSync(apiUrl, { expectedSeq: seq });
     if (ok) return { sourceUsed: 'api' };
   }
 
+  // 3b. For Italian single words only: try Kitten TTS 2 Nano before falling back to device it-IT TTS
+  if (isItalian) {
+    const normalizedIt = normalizeItalianForTts(text);
+    const voiceId = italianVoice ?? activeAudioCourse.italianVoice ?? DEFAULT_ITALIAN_VOICE;
+    if (isKittenLangReady('it')) {
+      const synth = await synthesizeKittenWav(normalizedIt, 'it', voiceId);
+      if (synth && seq === activePlaybackSeq) {
+        const ok = await playAudioElementSync(synth.wavUrl, {
+          revokeOnDone: true,
+          expectedSeq: seq,
+        });
+        if (ok) return { sourceUsed: 'local' };
+      }
+    } else if (activeAudioCourse.voiceEngine === 'kitten-nano') {
+      void ensureKittenLangReady('it');
+    }
+  }
+
+  if (seq !== activePlaybackSeq) return { sourceUsed: 'unavailable' };
+
   // 4. Device TTS fallback strictly matching the requested locale & language
-  const ttsText = resolvedTag.toLowerCase().startsWith('en') ? normalizeTextForTts(text) : text.trim();
+  const ttsText = isItalian
+    ? normalizeItalianForTts(text)
+    : resolvedTag.toLowerCase().startsWith('en')
+    ? normalizeTextForTts(text)
+    : text.trim();
   const ttsOk = await speakWithDeviceTts(ttsText, preferredLocale, resolvedTag);
   if (ttsOk) {
     return { sourceUsed: 'tts' };

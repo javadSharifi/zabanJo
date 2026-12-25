@@ -71,6 +71,15 @@ export function chooseExerciseKindForReview(
   return { kind: index % 3 === 0 ? 'cloze' : 'recognition', skill: 'recognition' };
 }
 
+function hashSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h >>> 0);
+}
+
 export function buildSessionPlan(params: {
   sessionId: string;
   courseId: string;
@@ -84,6 +93,7 @@ export function buildSessionPlan(params: {
   grammarPoints: GrammarPointRecord[];
   now: Date;
   showVulgar: boolean;
+  rotationSeed?: number;
 }): SessionRecord {
   const {
     sessionId,
@@ -100,6 +110,7 @@ export function buildSessionPlan(params: {
     showVulgar,
   } = params;
 
+  const seed = params.rotationSeed ?? hashSeed(`${sessionId}:${learningDay}`);
   const eligibleWords = words.filter((w) => w.is_active && (showVulgar || !w.is_vulgar));
   const items: SessionItemRecord[] = [];
   const usedWordIds = new Set<number>();
@@ -130,20 +141,35 @@ export function buildSessionPlan(params: {
     });
   };
 
-  // 1. 3-second guaranteed easy win warmup (familiar word with high stability or rank 1-20)
-  const knownFamiliar = eligibleWords
+  // 1. 3-second guaranteed easy win warmup (rotate across familiar words so it isn't always word #1)
+  const knownFamiliarPool = eligibleWords
     .filter((w) => {
       const p = progressMap.get(w.id);
       return p && (p.status === 'review' || p.status === 'mastered_skip') && p.stability >= 3;
     })
-    .sort((a, b) => (progressMap.get(b.id)?.stability ?? 0) - (progressMap.get(a.id)?.stability ?? 0))[0];
+    .sort((a, b) => {
+      const pa = progressMap.get(a.id);
+      const pb = progressMap.get(b.id);
+      const la = pa?.last_review_at ? new Date(pa.last_review_at).getTime() : 0;
+      const lb = pb?.last_review_at ? new Date(pb.last_review_at).getTime() : 0;
+      if (la !== lb) return la - lb;
+      return (pb?.stability ?? 0) - (pa?.stability ?? 0);
+    })
+    .slice(0, 12);
 
-  const warmupWord =
-    knownFamiliar ??
-    eligibleWords.find((w) => {
+  const fallbackWarmupPool = eligibleWords
+    .filter((w) => {
       const p = progressMap.get(w.id);
       return !p || p.status !== 'parked';
-    });
+    })
+    .slice(0, 20);
+
+  const warmupWord =
+    knownFamiliarPool.length > 0
+      ? knownFamiliarPool[seed % knownFamiliarPool.length]
+      : fallbackWarmupPool.length > 0
+      ? fallbackWarmupPool[seed % fallbackWarmupPool.length]
+      : undefined;
 
   if (warmupWord) {
     usedWordIds.add(warmupWord.id);
@@ -202,6 +228,7 @@ export function buildSessionPlan(params: {
   }
 
   // 5. New words (up to plan.maxNewWords, ordered by frequency rank)
+  const addedNewWords: WordRecord[] = [];
   if (plan.maxNewWords > 0) {
     const newWords = eligibleWords
       .filter((w) => {
@@ -214,20 +241,29 @@ export function buildSessionPlan(params: {
 
     newWords.forEach((w) => {
       usedWordIds.add(w.id);
+      addedNewWords.push(w);
       pushItem('new_word_intro', w.id, null, 'recognition', 'معرفی کلمهٔ تازه در جمله');
     });
   }
 
-  // 6. Grammar micro-point for current season (if not tired)
+  // 6. Grammar micro-point for current season (rotate across points in the season)
   if (energy !== 'tired') {
-    const seasonGrammar = grammarPoints.find((g) => g.season_id === seasonId) ?? grammarPoints[0];
-    if (seasonGrammar) {
-      pushItem('grammar_drill', null, seasonGrammar.id, 'production', seasonGrammar.title_fa);
+    const seasonGrammars = grammarPoints.filter((g) => g.season_id === seasonId);
+    const grammarPool = seasonGrammars.length > 0 ? seasonGrammars : grammarPoints;
+    const selectedGrammar =
+      grammarPool.length > 0 ? grammarPool[seed % grammarPool.length] : undefined;
+    if (selectedGrammar) {
+      pushItem('grammar_drill', null, selectedGrammar.id, 'production', selectedGrammar.title_fa);
     }
   }
 
-  // 7. Listening comprehension or quiet sentence/IPA check (no user voice recording)
-  const listeningCandidate = dueWords[0] ?? warmupWord;
+  // 7. Listening comprehension or quiet sentence/IPA check (avoid repeating warmup word when alternatives exist)
+  const otherFamiliar = knownFamiliarPool.filter((w) => w.id !== warmupWord?.id);
+  const listeningCandidate =
+    dueWords[0] ??
+    (otherFamiliar.length > 0 ? otherFamiliar[(seed + 1) % otherFamiliar.length] : undefined) ??
+    addedNewWords[0] ??
+    warmupWord;
   if (listeningCandidate && energy !== 'tired') {
     const listeningKind: SessionExerciseKind =
       quietMode === 'silent'

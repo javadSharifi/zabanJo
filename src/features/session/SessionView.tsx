@@ -70,14 +70,13 @@ interface SessionViewProps {
   soundEffects: boolean;
   seasonTitle: string;
   seasonProgressPercent: number;
-  storyCoveragePercent: number;
-  nextStoryTitle: string;
+  leitnerDueCount: number;
   getWordHydrated: (wordId: number) => Promise<HydratedWord | null>;
   onQuietModeChange: (q: QuietMode) => void;
   onAccentChange: (accent: AccentLocale) => void;
   onLookupTerm: (req: LookupTermRequest) => void;
   onTriggerToast: (message: string, undoAction?: (() => void) | null) => void;
-  onGoToStory: () => void;
+  onGoToLeitner: () => void;
   onExitSession: (updatedSettings?: UserSettings) => void;
 }
 
@@ -132,14 +131,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
   soundEffects,
   seasonTitle,
   seasonProgressPercent,
-  storyCoveragePercent,
-  nextStoryTitle,
+  leitnerDueCount,
   getWordHydrated,
   onQuietModeChange,
   onAccentChange,
   onLookupTerm,
   onTriggerToast,
-  onGoToStory,
+  onGoToLeitner,
   onExitSession,
 }) => {
   const [session, setSession] = useState<SessionRecord>(initialSession);
@@ -235,12 +233,33 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   const recognitionChoices = useMemo(() => {
     if (!hydrated) return [];
-    const others = words
-      .filter((w) => w.id !== hydrated.word.id && (settings.show_vulgar || !w.is_vulgar))
-      .sort((a, b) => Math.abs(a.id - hydrated.word.id) - Math.abs(b.id - hydrated.word.id))
-      .slice(0, currentItem?.kind === 'warmup_win' ? 1 : 3);
-    return [hydrated.word, ...others].sort((a, b) => a.word.localeCompare(b.word));
-  }, [hydrated, words, settings.show_vulgar, currentItem?.kind]);
+    const targetTr = hydrated.word.translation_fa.trim().toLowerCase();
+    const candidates = words.filter(
+      (w) =>
+        w.id !== hydrated.word.id &&
+        (settings.show_vulgar || !w.is_vulgar) &&
+        w.translation_fa.trim().toLowerCase() !== targetTr
+    );
+    const seedStr = `${currentItem?.id ?? ''}:${hydrated.word.id}`;
+    let h = 2166136261;
+    for (let i = 0; i < seedStr.length; i++) {
+      h ^= seedStr.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const seed = Math.abs(h >>> 0);
+    const pool = candidates.slice(0, Math.min(candidates.length, 60));
+    const needed = currentItem?.kind === 'warmup_win' ? 1 : 3;
+    const picked: WordRecord[] = [];
+    const usedTr = new Set<string>([targetTr]);
+    for (let i = 0; i < pool.length && picked.length < needed; i++) {
+      const cand = pool[(seed + i * 7) % pool.length];
+      const tr = cand.translation_fa.trim().toLowerCase();
+      if (usedTr.has(tr)) continue;
+      usedTr.add(tr);
+      picked.push(cand);
+    }
+    return [hydrated.word, ...picked].sort((a, b) => a.word.localeCompare(b.word));
+  }, [hydrated, words, settings.show_vulgar, currentItem?.kind, currentItem?.id]);
 
   const activeGrammar = useMemo(() => {
     if (!currentItem?.grammar_id) return null;
@@ -413,7 +432,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
       const capabilitySummary = session.is_return_session
         ? 'برگشتن همیشه از ادامه دادن سخت‌تره؛ دمت گرم که اومدی.'
         : producedCount > 0
-        ? `امروز ${toFaDigits(producedCount)} بار خودت واژه یا جمله تولید کردی و ${toFaDigits(storyCoveragePercent)}٪ داستان فردا را می‌فهمی.`
+        ? `امروز ${toFaDigits(producedCount)} بار خودت واژه یا جمله تولید کردی و ${toFaDigits(leitnerDueCount)} کارت در لایتنر منتظر مرورند.`
         : `امروز ${toFaDigits(correctCount)} کلمه و نکته را با موفقیت مرور و تثبیت کردی.`;
 
       const completedSession: SessionRecord = {
@@ -573,19 +592,18 @@ export const SessionView: React.FC<SessionViewProps> = ({
         <ProgressMirrorSheet
           summary={{
             wordsProduced: Math.max(1, session.produced_count || session.correct_count),
-            storyCoverage: storyCoveragePercent,
+            leitnerDueCount,
             abilityText:
               session.capability_summary_fa ||
               `امروز ${toFaDigits(session.correct_count)} پاسخ موفق داشتی و ${toFaDigits(session.produced_count)} مورد را خودت تولید کردی.`,
             isReturn: session.is_return_session,
             seasonTitle,
             seasonProgress: Math.min(100, seasonProgressPercent + (session.is_return_session ? 4 : 6)),
-            nextStoryTitle,
           }}
           onClose={() => onExitSession()}
           onGoToday={() => onExitSession()}
-          onGoToStory={() => {
-            onGoToStory();
+          onGoToLeitner={() => {
+            onGoToLeitner();
           }}
         />
       </div>

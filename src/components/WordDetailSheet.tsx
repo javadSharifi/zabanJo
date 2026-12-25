@@ -205,7 +205,8 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
       translationFa,
       fallbackTerm?.sourceStoryId ?? null,
       hydrated ? [hydrated.word.id] : [],
-      new Date()
+      new Date(),
+      hydrated?.word.course_id ?? settings.current_course_id ?? 'en-fa'
     );
     await upsertSavedPhrase(created);
     onUpdated();

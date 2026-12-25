@@ -18,6 +18,7 @@ import {
   Volume2,
   WifiOff,
 } from 'lucide-react';
+import { ItalianTtsSettingsCard } from '../../components/ItalianTtsSettingsCard';
 import { StripedLiquidBar, ToggleSwitch } from '../../components/JoyVisuals';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
 import { db } from '../../data/db';
@@ -81,6 +82,7 @@ interface WordsAndSettingsViewProps {
   onOpenWord: (wordId: number) => void;
   onSwitchCourse: (courseId: string) => void;
   onSettingsChanged: (next: UserSettings) => void;
+  onOpenOnboarding?: () => void;
   onDataChanged: () => void;
   onTriggerToast: (message: string) => void;
 }
@@ -109,6 +111,7 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
   onOpenWord,
   onSwitchCourse,
   onSettingsChanged,
+  onOpenOnboarding,
   onDataChanged,
   onTriggerToast,
 }) => {
@@ -242,12 +245,15 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
         }
         setOfflinePercent(Math.round(25 + ((i + 1) / targets.length) * 60));
       }
-      // Also pre-warm first 12 word pronunciations for current accent
+      // Also pre-warm first 12 word pronunciations for current course & accent
       const sampleWords = words.slice(0, 12);
+      const langTag = resolveCourseLangTag(activeCourse.id, settings.accent);
       if (cache && navigator.onLine !== false) {
         for (const w of sampleWords) {
           try {
-            await cache.add(`/api/pronounce?text=${encodeURIComponent(w.word)}&locale=${settings.accent}`);
+            await cache.add(
+              `/api/pronounce?text=${encodeURIComponent(w.word)}&locale=${settings.accent}&lang=${encodeURIComponent(langTag)}`
+            );
           } catch {
             // ignore
           }
@@ -655,6 +661,70 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
             </div>
           </section>
 
+          {/* Profile Name & Voice Engine Selector */}
+          <section className="joy-card rounded-[26px] p-4 space-y-3 lg:col-span-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h3 className="text-xs font-extrabold text-zinc-500 dark:text-zinc-400">
+                  پروفایل و موتور صدا
+                </h3>
+                <p className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  نام نمایشی: <span className="font-bold text-zinc-800 dark:text-zinc-100">{settings.display_name || 'ثبت نشده'}</span> · موتور فعال:{' '}
+                  <span className="font-bold text-violet-600 dark:text-fuchsia-300">
+                    {settings.voice_engine === 'kitten-nano' ? 'Kitten TTS 2 Nano (آفلاین)' : 'صدای دستگاه (۰ MB)'}
+                  </span>
+                </p>
+              </div>
+              {onOpenOnboarding && (
+                <button
+                  type="button"
+                  onClick={onOpenOnboarding}
+                  className="px-3.5 py-2 rounded-xl text-[11px] font-bold bg-violet-500/12 text-violet-700 dark:bg-violet-500/20 dark:text-violet-200 active:scale-95 transition"
+                >
+                  تغییر نام / انتخاب دوبارهٔ موتور صدا
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void patchSettings({ voice_engine: 'device' }, 'موتور صدا روی صدای دستگاه (۰ MB) تنظیم شد.')
+                }
+                className={`p-3 rounded-2xl text-right border transition active:scale-95 ${
+                  (settings.voice_engine ?? 'device') === 'device'
+                    ? 'bg-emerald-500/12 border-emerald-500/50 text-emerald-900 dark:bg-emerald-500/20 dark:border-emerald-400/55 dark:text-emerald-100'
+                    : 'bg-zinc-50 border-zinc-200/70 text-zinc-700 dark:bg-white/[0.05] dark:border-white/10 dark:text-zinc-200'
+                }`}
+              >
+                <p className="text-xs font-extrabold">صدای دستگاه</p>
+                <p className="text-[10px] opacity-80 mt-0.5">۰ MB · فوری بدون دانلود</p>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void patchSettings({ voice_engine: 'kitten-nano' }, 'موتور صدا روی Kitten TTS 2 Nano تنظیم شد.')
+                }
+                className={`p-3 rounded-2xl text-right border transition active:scale-95 ${
+                  settings.voice_engine === 'kitten-nano'
+                    ? 'bg-violet-500/12 border-violet-500/50 text-violet-900 dark:bg-violet-500/22 dark:border-violet-400/55 dark:text-white'
+                    : 'bg-zinc-50 border-zinc-200/70 text-zinc-700 dark:bg-white/[0.05] dark:border-white/10 dark:text-zinc-200'
+                }`}
+              >
+                <p className="text-xs font-extrabold">Kitten TTS 2 Nano</p>
+                <p className="text-[10px] opacity-80 mt-0.5">آفلاین · ۲۴kHz (EN / IT)</p>
+              </button>
+            </div>
+          </section>
+
+          {/* Italian Kitten TTS 2 Nano (lazy download, offline cache, 4 voices) */}
+          <ItalianTtsSettingsCard
+            selectedVoice={settings.italian_voice}
+            quietMode={quietMode}
+            onSelectVoice={(voice) => void patchSettings({ italian_voice: voice })}
+            onTriggerToast={onTriggerToast}
+          />
+
           {/* Rest Days & 4 AM Day Boundary */}
           <section className="joy-card rounded-[26px] p-4 space-y-3.5">
             <div>
@@ -894,7 +964,7 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
                         : await loginCloudAccount(cloudEmail, cloudPassword);
                     setCloudUser(user);
                     setCloudPassword('');
-                    const syncRes = await syncWithCloudflare();
+                    const syncRes = await syncWithCloudflare({ pullFirst: authMode === 'login' });
                     setLastSyncedAt(syncRes.syncedAt);
                     onDataChanged();
                     onTriggerToast(

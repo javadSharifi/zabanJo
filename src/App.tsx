@@ -8,6 +8,7 @@ import {
   QuickLevelCheckSheet,
 } from './components/JoySheets';
 import { LiquidGlassNav, NavTab } from './components/LiquidGlassNav';
+import { OnboardingWizard } from './components/OnboardingWizard';
 import { LookupTermRequest, WordDetailSheet } from './components/WordDetailSheet';
 import { db } from './data/db';
 import {
@@ -20,20 +21,20 @@ import {
   updateSettings,
   upsertSavedPhrase,
 } from './data/repository';
-import { computeStoryCoverage } from './domain/contentMapper';
 import {
   DEFAULT_COURSE_ID,
   filterRecordsByCourse,
   getCourseProfile,
 } from './domain/courses';
 import { diffLearningDays, getLearningDay, getTimePeriod } from './domain/dayBoundary';
+import { summarizeLeitnerBoxes } from './domain/leitner';
 import { buildLexiconSearchIndex } from './domain/lexiconIndex';
 import { evaluateLoadGovernor, softRescheduleQueue } from './domain/loadGovernor';
 import { getActivePhrases } from './domain/phraseQueue';
 import { buildSessionPlan } from './domain/sessionPlanner';
+import { LeitnerView } from './features/leitner/LeitnerView';
 import { ProgressView } from './features/progress/ProgressView';
 import { SessionView } from './features/session/SessionView';
-import { StoryView } from './features/story/StoryView';
 import { TodayView } from './features/today/TodayView';
 import { WordsAndSettingsView } from './features/words/WordsAndSettingsView';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -50,7 +51,6 @@ import {
   SeasonMissionRecord,
   SeasonRecord,
   SessionRecord,
-  StoryRecord,
   UserSettings,
   UserWordProgress,
   WordRecord,
@@ -77,7 +77,6 @@ export default function App() {
   const [seasons, setSeasons] = useState<SeasonRecord[]>([]);
   const [missions, setMissions] = useState<SeasonMissionRecord[]>([]);
   const [grammarPoints, setGrammarPoints] = useState<GrammarPointRecord[]>([]);
-  const [stories, setStories] = useState<StoryRecord[]>([]);
   const [words, setWords] = useState<WordRecord[]>([]);
   const [progressList, setProgressList] = useState<UserWordProgress[]>([]);
   const [reviewEvents, setReviewEvents] = useState<ReviewEvent[]>([]);
@@ -105,6 +104,7 @@ export default function App() {
   const [showPhraseQueue, setShowPhraseQueue] = useState(false);
   const [showQuickLevel, setShowQuickLevel] = useState(false);
   const [showTodayMirror, setShowTodayMirror] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const triggerToast = useCallback((message: string, undoAction: (() => void) | null = null) => {
@@ -125,7 +125,6 @@ export default function App() {
       allSeasons,
       allMissions,
       allGrammar,
-      allStories,
       allWords,
       allProgress,
       allEvents,
@@ -138,7 +137,6 @@ export default function App() {
       db.seasons.orderBy('id').toArray(),
       db.season_missions.toArray(),
       db.grammar_points.toArray(),
-      db.stories.toArray(),
       db.words.orderBy('rank_order').toArray(),
       db.user_word_progress.toArray(),
       db.review_events.toArray(),
@@ -152,7 +150,6 @@ export default function App() {
     const courseWords = filterRecordsByCourse(allWords, activeCourseId);
     const courseSeasons = filterRecordsByCourse(allSeasons, activeCourseId);
     const courseGrammar = filterRecordsByCourse(allGrammar, activeCourseId);
-    const courseStories = filterRecordsByCourse(allStories, activeCourseId);
     const courseProgress = filterRecordsByCourse(allProgress, activeCourseId);
     const courseEvents = filterRecordsByCourse(allEvents, activeCourseId);
     const coursePhrases = filterRecordsByCourse(allPhrases, activeCourseId);
@@ -161,7 +158,7 @@ export default function App() {
 
     setSettings(loadedSettings);
     setCourses(allCourses);
-    // Fall back to default starter curriculum only if a newly imported language lacks stories/seasons yet
+    // Fall back to default starter curriculum only if a newly imported language lacks seasons yet
     setSeasons(courseSeasons.length > 0 ? courseSeasons : allSeasons);
     setMissions(
       courseSeasons.length > 0
@@ -169,7 +166,6 @@ export default function App() {
         : allMissions
     );
     setGrammarPoints(courseGrammar);
-    setStories(courseStories);
     setWords(courseWords);
     setProgressList(courseProgress);
     setReviewEvents(courseEvents);
@@ -264,8 +260,11 @@ export default function App() {
       langTagPrimary: activeCourse.ttsLocalePrimary,
       langTagSecondary: activeCourse.ttsLocaleSecondary,
       supportsLocalExampleTts: activeCourse.supportsLocalExampleTts,
+      voiceEngine: settings?.voice_engine,
+      englishVoice: settings?.english_voice,
+      italianVoice: settings?.italian_voice,
     });
-  }, [activeCourse]);
+  }, [activeCourse, settings?.voice_engine, settings?.english_voice, settings?.italian_voice]);
 
   const handleSwitchCourse = async (courseId: string) => {
     if (!settings) return;
@@ -379,10 +378,10 @@ export default function App() {
     [savedPhrases]
   );
 
-  const primaryStory = stories[0];
-  const storyCoveragePercent = primaryStory
-    ? computeStoryCoverage(primaryStory.word_ids, progressMap)
-    : 90;
+  const leitnerSummary = useMemo(
+    () => summarizeLeitnerBoxes(savedPhrases, progressList, new Date()),
+    [savedPhrases, progressList]
+  );
 
   const startFreshSession = async () => {
     if (!settings) return;
@@ -542,16 +541,15 @@ export default function App() {
           soundEffects={soundEffects}
           seasonTitle={currentSeason.title_fa}
           seasonProgressPercent={seasonProgressPercent}
-          storyCoveragePercent={storyCoveragePercent}
-          nextStoryTitle={primaryStory?.title_fa ?? 'داستان روزانه'}
+          leitnerDueCount={leitnerSummary.totalDue}
           getWordHydrated={getHydratedWord}
           onQuietModeChange={(q) => void handleChangeQuietMode(q)}
           onAccentChange={handleAccentChange}
           onLookupTerm={openWordByTerm}
           onTriggerToast={triggerToast}
-          onGoToStory={() => {
+          onGoToLeitner={() => {
             setActiveSession(null);
-            setActiveTab('story');
+            setActiveTab('leitner');
             void loadAllState();
           }}
           onExitSession={async () => {
@@ -577,8 +575,8 @@ export default function App() {
                 seasonProgressPercent={seasonProgressPercent}
                 resumableSession={resumableSession}
                 savedPhrasesCount={activePhrasesCount}
-                storyCoveragePercent={storyCoveragePercent}
-                nextStoryTitle={primaryStory?.title_fa ?? 'کافهٔ محله'}
+                leitnerDueCount={leitnerSummary.totalDue}
+                leitnerTotalCount={leitnerSummary.totalCards}
                 isDark={isDark}
                 isOnline={isOnline}
                 onEnergyChange={setEnergy}
@@ -595,18 +593,18 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'story' && (
-              <StoryView
-                stories={stories}
+            {activeTab === 'leitner' && (
+              <LeitnerView
+                words={words}
                 progressList={progressList}
                 savedPhrases={savedPhrases}
                 settings={settings}
                 quietMode={quietMode}
-                knownWordsSet={knownWordsSet}
+                soundEffects={soundEffects}
                 onCycleQuietMode={handleCycleQuietMode}
                 onOpenWord={openWordById}
-                onLookupTerm={openWordByTerm}
-                onOpenPhraseQueue={() => setShowPhraseQueue(true)}
+                onDataChanged={() => void loadAllState()}
+                onTriggerToast={triggerToast}
               />
             )}
 
@@ -641,6 +639,7 @@ export default function App() {
                 onOpenWord={openWordById}
                 onSwitchCourse={(id) => void handleSwitchCourse(id)}
                 onSettingsChanged={(next) => setSettings(next)}
+                onOpenOnboarding={() => setShowOnboarding(true)}
                 onDataChanged={() => void loadAllState()}
                 onTriggerToast={triggerToast}
               />
@@ -655,22 +654,36 @@ export default function App() {
         </>
       )}
 
+      {/* First-launch / Re-run Onboarding Wizard */}
+      {(!settings.onboarding_done || showOnboarding) && (
+        <OnboardingWizard
+          initialSettings={settings}
+          onComplete={async (patch) => {
+            const next = await updateSettings(patch);
+            setSettings(next);
+            setShowOnboarding(false);
+            await loadAllState();
+            const namePart = next.display_name ? `${next.display_name}، ` : '';
+            triggerToast(`${namePart}تنظیمات اولیه با موفقیت ذخیره شد!`);
+          }}
+        />
+      )}
+
       {/* Overlays & Bottom-Sheet Modals */}
       {showTodayMirror && (
         <ProgressMirrorSheet
           summary={{
             wordsProduced: progressList.filter((p) => p.production_score >= 50).length,
-            storyCoverage: storyCoveragePercent,
+            leitnerDueCount: leitnerSummary.totalDue,
             abilityText: currentSeason.capability_fa,
             isReturn: loadPlan.isReturnSession,
             seasonTitle: currentSeason.title_fa,
             seasonProgress: seasonProgressPercent,
-            nextStoryTitle: primaryStory?.title_fa,
           }}
           onClose={() => setShowTodayMirror(false)}
-          onGoToStory={() => {
+          onGoToLeitner={() => {
             setShowTodayMirror(false);
-            setActiveTab('story');
+            setActiveTab('leitner');
           }}
         />
       )}

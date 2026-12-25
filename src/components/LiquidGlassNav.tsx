@@ -1,7 +1,7 @@
 import React from 'react';
-import { BookOpen, Home, Play, Settings, TrendingUp } from 'lucide-react';
+import { Home, Layers, Play, Settings, TrendingUp } from 'lucide-react';
 
-export type NavTab = 'today' | 'session_launch' | 'story' | 'progress' | 'words';
+export type NavTab = 'today' | 'session_launch' | 'leitner' | 'progress' | 'words';
 
 interface LiquidGlassNavProps {
   activeTab: NavTab;
@@ -18,7 +18,7 @@ const NAV_ITEMS: {
 }[] = [
   { id: 'today', label: 'امروز', icon: Home },
   { id: 'session_launch', label: 'جلسه', icon: Play, isAction: true },
-  { id: 'story', label: 'داستان', icon: BookOpen },
+  { id: 'leitner', label: 'لایتنر', icon: Layers },
   { id: 'progress', label: 'پیشرفت', icon: TrendingUp },
   { id: 'words', label: 'واژگان', icon: Settings },
 ];

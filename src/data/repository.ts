@@ -60,6 +60,9 @@ export function createDefaultSettings(now = new Date()): UserSettings {
     preferred_time_fa: 'بعد از صبحانه',
     onboarding_done: false,
     current_course_id: DEFAULT_COURSE_ID,
+    voice_engine: 'device',
+    english_voice: 'eleanor',
+    italian_voice: 'francesca',
     current_season_id: 1,
     season_start_day: today,
     content_version: '4.0-compact',
@@ -81,7 +84,12 @@ export async function ensureSettings(now = new Date()): Promise<UserSettings> {
 
 export async function updateSettings(patch: Partial<UserSettings>): Promise<UserSettings> {
   const current = await ensureSettings();
-  const next: UserSettings = { ...current, ...patch, id: 'default' };
+  const next: UserSettings = {
+    ...current,
+    ...patch,
+    id: 'default',
+    updated_at: new Date().toISOString(),
+  };
   await db.user_settings.put(next);
   return next;
 }

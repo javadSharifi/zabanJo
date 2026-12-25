@@ -62,7 +62,7 @@ export const COURSE_REGISTRY: CourseProfile[] = [
     ttsLocaleSecondary: 'it-IT',
     accentLabels: { primary: 'ایتالیا (IT)', secondary: 'ایتالیا (IT)' },
     dataDir: '/data/courses/it-fa',
-    supportsLocalExampleTts: false,
+    supportsLocalExampleTts: true,
     idOffset: 600_000,
     bundled: true,
     bundledVersion: 'it-fa-v4-1',

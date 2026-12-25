@@ -41,8 +41,8 @@ interface TodayViewProps {
   seasonProgressPercent: number;
   resumableSession: SessionRecord | null;
   savedPhrasesCount: number;
-  storyCoveragePercent: number;
-  nextStoryTitle: string;
+  leitnerDueCount: number;
+  leitnerTotalCount: number;
   isDark: boolean;
   isOnline: boolean;
   onEnergyChange: (mode: EnergyMode) => void;
@@ -86,8 +86,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   seasonProgressPercent,
   resumableSession,
   savedPhrasesCount,
-  storyCoveragePercent,
-  nextStoryTitle,
+  leitnerDueCount,
+  leitnerTotalCount,
   isDark,
   isOnline,
   onEnergyChange,
@@ -133,7 +133,14 @@ export const TodayView: React.FC<TodayViewProps> = ({
     });
   }, [settings.active_days, settings.rest_days, settings.day_boundary_hour, isReturn]);
 
-  const greetingText = isReturn ? 'خوش برگشتی!' : 'سلام، آمادهٔ امروز؟';
+  const userName = settings.display_name?.trim();
+  const greetingText = isReturn
+    ? userName
+      ? `خوش برگشتی، ${userName}!`
+      : 'خوش برگشتی!'
+    : userName
+    ? `سلام ${userName}، آمادهٔ امروز؟`
+    : 'سلام، آمادهٔ امروز؟';
 
   return (
     <div className="space-y-4">
@@ -383,18 +390,20 @@ export const TodayView: React.FC<TodayViewProps> = ({
       <section className="joy-enter joy-delay-4 grid grid-cols-2 md:grid-cols-4 gap-3">
         <button
           type="button"
-          onClick={() => onNavigate('story')}
+          onClick={() => onNavigate('leitner')}
           className="joy-card group rounded-[26px] p-4 text-right flex flex-col justify-between min-h-[128px] transition-all duration-300 active:scale-[0.96] hover:-translate-y-0.5"
         >
           <div>
-            <h3 className="text-sm font-extrabold">داستان هم‌سطح</h3>
-            <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400">
-              {toFaDigits(storyCoveragePercent)}٪ واژه‌های آشنا
+            <h3 className="text-sm font-extrabold">جعبهٔ لایتنر</h3>
+            <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400 tabular-nums">
+              {leitnerDueCount > 0
+                ? `${toFaDigits(leitnerDueCount)} کارت آمادهٔ مرور`
+                : `${toFaDigits(leitnerTotalCount)} کارت در ۵ جعبه`}
             </p>
           </div>
           <div className="flex items-end justify-between mt-3">
             <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:bg-orange-500/22 dark:text-orange-200">
-              ۳ دقیقه
+              ۵ جعبه
             </span>
             <div className="joy-float group-hover:scale-110 transition duration-300">
               <BentoIconStory />
@@ -466,22 +475,29 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </button>
       </section>
 
-      {/* Tomorrow Curiosity Card */}
+      {/* Leitner Quick Review Bar */}
       <button
         type="button"
-        onClick={() => onNavigate('story')}
+        onClick={() => onNavigate('leitner')}
         className="joy-enter joy-delay-5 joy-card w-full text-right cursor-pointer rounded-[24px] p-4 flex items-center justify-between gap-3 transition active:scale-[0.98]"
       >
         <div className="space-y-2 flex-1">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold truncate">
-              پیش‌نمایش داستان بعدی · {nextStoryTitle}
+              مرور ذخیره‌شده‌ها در جعبهٔ لایتنر
             </span>
             <span className="text-[11px] font-bold text-fuchsia-600 dark:text-fuchsia-300 whitespace-nowrap tabular-nums">
-              {toFaDigits(storyCoveragePercent)}٪ آماده
+              {toFaDigits(leitnerDueCount)} آماده / {toFaDigits(leitnerTotalCount)} کل
             </span>
           </div>
-          <StripedLiquidBar percent={storyCoveragePercent} height="h-2.5" />
+          <StripedLiquidBar
+            percent={
+              leitnerTotalCount > 0
+                ? Math.round(((leitnerTotalCount - leitnerDueCount) / leitnerTotalCount) * 100)
+                : 0
+            }
+            height="h-2.5"
+          />
         </div>
       </button>
     </div>

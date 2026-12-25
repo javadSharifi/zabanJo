@@ -21,6 +21,13 @@ import {
   MAX_ACTIVE_PHRASES,
 } from '../src/domain/phraseQueue';
 import {
+  buildLeitnerCards,
+  getPhraseLeitnerBox,
+  getProgressLeitnerBox,
+  reviewPhraseLeitner,
+  summarizeLeitnerBoxes,
+} from '../src/domain/leitner';
+import {
   buildSessionPlan,
   isSessionResumable,
   shouldContinueAddingNewWord,
@@ -40,6 +47,17 @@ import {
   searchLexicon,
 } from '../src/domain/lexiconIndex';
 import { normalizeTextForTts } from '../src/services/audio';
+import { normalizeItalianForTts, numberToItalianWords } from '../src/domain/italianTextNormalizer';
+import { encodePcmFloat32ToWavBuffer, KITTEN_SAMPLE_RATE } from '../src/domain/wavEncoder';
+import { parseNpyFloat32 } from '../src/domain/npzReader';
+import {
+  ENGLISH_KITTEN_VOICES,
+  ITALIAN_VOICES,
+  getLangOnlyKittenBytes,
+  getSharedKittenBytes,
+  getTotalKittenBytes,
+  getVoiceEngineOptionsForLang,
+} from '../src/domain/voiceEngines';
 import {
   COURSE_REGISTRY,
   filterRecordsByCourse,
@@ -576,3 +594,312 @@ test('multi-language course registry namespaces word IDs safely and isolates cou
   assert.equal(filterRecordsByCourse(mixed, 'en-fa').length, 1);
   assert.equal(filterRecordsByCourse(mixed, 'de-fa').length, 1);
 });
+
+test('normalizeItalianForTts expands abbreviations and clock times while preserving accents', () => {
+  assert.equal(numberToItalianWords(10), 'dieci');
+  assert.equal(numberToItalianWords(30), 'trenta');
+  assert.equal(numberToItalianWords(21), 'ventuno');
+  assert.equal(
+    normalizeItalianForTts('Sig.ra Rossi e Dott. Bianchi alle 10:30, n. 5, ecc.'),
+    'Signora Rossi e Dottore Bianchi alle dieci e trenta, numero cinque, eccetera'
+  );
+  assert.equal(
+    normalizeItalianForTts('Il Sig. Marco arriva alle 08:00.'),
+    'Il Signor Marco arriva alle otto.'
+  );
+  assert.equal(normalizeItalianForTts('Il cane è piccolo.'), 'Il cane è piccolo.');
+  assert.equal(normalizeItalianForTts('La mia àncora è pesante.'), 'La mia àncora è pesante.');
+  assert.equal(normalizeItalianForTts('Sono ancora qui.'), 'Sono ancora qui.');
+});
+
+test('encodePcmFloat32ToWavBuffer writes valid 24kHz 16-bit mono RIFF/WAVE header', () => {
+  const samples = new Float32Array([0, 0.5, -0.5, 2.0, -2.0]);
+  const ab = encodePcmFloat32ToWavBuffer(samples, KITTEN_SAMPLE_RATE);
+  assert.equal(ab.byteLength, 44 + samples.length * 2);
+  const view = new DataView(ab);
+  const ascii = (start: number, len: number) =>
+    String.fromCharCode(...new Uint8Array(ab, start, len));
+  assert.equal(ascii(0, 4), 'RIFF');
+  assert.equal(ascii(8, 4), 'WAVE');
+  assert.equal(ascii(12, 4), 'fmt ');
+  assert.equal(view.getUint16(20, true), 1); // PCM
+  assert.equal(view.getUint16(22, true), 1); // mono
+  assert.equal(view.getUint32(24, true), 24000); // sample rate
+  assert.equal(view.getUint16(34, true), 16); // bits per sample
+  assert.equal(ascii(36, 4), 'data');
+  assert.equal(view.getUint32(40, true), 10);
+  // Clamping check: +2.0 -> 32767, -2.0 -> -32768
+  assert.equal(view.getInt16(44 + 6, true), 32767);
+  assert.equal(view.getInt16(44 + 8, true), -32768);
+});
+
+test('parseNpyFloat32 parses minimal Kitten voice pack array header and float values', () => {
+  const headerStr = "{'descr': '<f4', 'fortran_order': False, 'shape': (1, 3), }\n";
+  const headerBytes = new TextEncoder().encode(headerStr);
+  const vals = new Float32Array([0.25, -0.5, 1.0]);
+  const full = new Uint8Array(10 + headerBytes.length + vals.byteLength);
+  full.set([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 1, 0], 0);
+  new DataView(full.buffer).setUint16(8, headerBytes.length, true);
+  full.set(headerBytes, 10);
+  full.set(new Uint8Array(vals.buffer), 10 + headerBytes.length);
+
+  const parsed = parseNpyFloat32(full, 'francesca');
+  assert.equal(parsed.name, 'francesca');
+  assert.deepEqual(parsed.shape, [1, 3]);
+  assert.equal(parsed.data.length, 3);
+  assert.equal(parsed.data[0], 0.25);
+  assert.equal(parsed.data[1], -0.5);
+  assert.equal(parsed.data[2], 1.0);
+});
+
+test('it-fa course profile is registered with unique offset and Italian TTS locale', () => {
+  const it = getCourseProfile('it-fa');
+  assert.equal(it.id, 'it-fa');
+  assert.equal(it.idOffset, 600_000);
+  assert.equal(it.ttsLocalePrimary, 'it-IT');
+  assert.equal(it.ttsLocaleSecondary, 'it-IT');
+  assert.equal(it.supportsLocalExampleTts, true);
+  assert.equal(resolveCourseLangTag('it-fa', 'us'), 'it-IT');
+  assert.equal(resolveCourseLangTag('it-fa', 'uk'), 'it-IT');
+});
+
+test('voice engine catalog computes exact fresh and incremental download sizes for EN and IT', () => {
+  assert.equal(ENGLISH_KITTEN_VOICES.length, 10);
+  assert.equal(ITALIAN_VOICES.length, 4);
+  assert.equal(getSharedKittenBytes(), 33_381_021);
+  assert.equal(getTotalKittenBytes('en'), 47_437_890);
+  assert.equal(getTotalKittenBytes('it'), 44_303_660);
+  assert.equal(getLangOnlyKittenBytes('en'), 14_056_869);
+  assert.equal(getLangOnlyKittenBytes('it'), 10_922_639);
+
+  const freshEn = getVoiceEngineOptionsForLang('en', false, false);
+  assert.equal(freshEn[0].id, 'device');
+  assert.equal(freshEn[0].deltaBytes, 0);
+  assert.equal(freshEn[1].deltaBytes, 47_437_890);
+
+  const incrementalEn = getVoiceEngineOptionsForLang('en', true, false);
+  assert.equal(incrementalEn[1].deltaBytes, 14_056_869);
+
+  const cachedIt = getVoiceEngineOptionsForLang('it', true, true);
+  assert.equal(cachedIt[1].deltaBytes, 0);
+  assert.equal(cachedIt[1].requiresDownload, false);
+});
+
+test('leitner 5-box progression advances on success, resets to box 1 on miss, and summarizes saved + learning cards', () => {
+  const now = new Date('2026-12-22T10:00:00.000Z');
+  const legacyPhrase = createSavedPhrase('take your time', 'عجله نکن', null, [], now, 'en-fa');
+  assert.equal(getPhraseLeitnerBox(legacyPhrase), 1);
+
+  const box2 = reviewPhraseLeitner(legacyPhrase, true, now);
+  assert.equal(box2.leitner_box, 2);
+  assert.equal(box2.reps, 1);
+  assert.equal(box2.last_result, 'correct');
+
+  const box3 = reviewPhraseLeitner(box2, true, now);
+  assert.equal(box3.leitner_box, 3);
+
+  const resetTo1 = reviewPhraseLeitner(box3, false, now);
+  assert.equal(resetTo1.leitner_box, 1);
+  assert.equal(resetTo1.lapses, 1);
+  assert.equal(resetTo1.last_result, 'wrong');
+
+  const progLearning = {
+    ...createInitialProgress(1),
+    status: 'review' as const,
+    stability: 14,
+    due_at: '2026-12-21T10:00:00.000Z',
+  };
+  assert.equal(getProgressLeitnerBox(progLearning), 4);
+
+  const progMastered = {
+    ...createInitialProgress(2),
+    status: 'mastered_skip' as const,
+    stability: 30,
+    next_mastered_check_at: '2027-01-20T10:00:00.000Z',
+  };
+  assert.equal(getProgressLeitnerBox(progMastered), 5);
+
+  const summary = summarizeLeitnerBoxes([legacyPhrase], [progLearning, progMastered], now);
+  assert.equal(summary.totalCards, 3);
+  assert.equal(summary.activePhrasesCount, 1);
+  assert.equal(summary.learningWordsCount, 2);
+  assert.equal(summary.masteredBoxCount, 1);
+  assert.equal(summary.totalDue, 2);
+
+  const cards = buildLeitnerCards({
+    phrases: [legacyPhrase],
+    progressList: [progLearning, progMastered],
+    words: [
+      {
+        id: 1,
+        course_id: 'en-fa',
+        word: 'hello',
+        rank_range: '1-100',
+        rank_order: 1,
+        part_of_speech: ['interjection'],
+        translation_fa: 'سلام',
+        explanation_fa: '',
+        is_vulgar: false,
+        content_rating: 'general',
+        cefr: 'A1',
+        cefr_source: 'compact_v4',
+        cefr_confidence: 'exact_word',
+        frequency_band: '1-100',
+        collocations: [],
+        forms: [],
+        tags: [],
+        mnemonic_fa: null,
+        confusables: null,
+        is_active: true,
+      },
+      {
+        id: 2,
+        course_id: 'en-fa',
+        word: 'world',
+        rank_range: '1-100',
+        rank_order: 2,
+        part_of_speech: ['noun'],
+        translation_fa: 'جهان',
+        explanation_fa: '',
+        is_vulgar: false,
+        content_rating: 'general',
+        cefr: 'A1',
+        cefr_source: 'compact_v4',
+        cefr_confidence: 'exact_word',
+        frequency_band: '1-100',
+        collocations: [],
+        forms: [],
+        tags: [],
+        mnemonic_fa: null,
+        confusables: null,
+        is_active: true,
+      },
+    ],
+    now,
+  });
+  assert.equal(cards.length, 3);
+  assert.equal(cards[0].kind, 'phrase');
+  assert.equal(cards[0].isDue, true);
+  assert.equal(cards[1].term, 'hello');
+  assert.equal(cards[2].isDue, false);
+});
+
+test('buildSessionPlan rotates warmup, grammar drill, and avoids repeating warmup in listening', () => {
+  const now = new Date('2026-12-23T10:00:00.000Z');
+  const words: WordRecord[] = [1, 2, 3, 4].map((id) => ({
+    id,
+    course_id: 'en-fa',
+    word: ['a', 'about', 'all', 'and'][id - 1],
+    rank_range: '1-100',
+    rank_order: id,
+    part_of_speech: ['other'],
+    translation_fa: ['یک', 'درباره', 'همه', 'و'][id - 1],
+    explanation_fa: '',
+    is_vulgar: false,
+    content_rating: 'general',
+    cefr: 'A1',
+    cefr_source: 'compact_v4',
+    cefr_confidence: 'exact_word',
+    frequency_band: '1-100',
+    collocations: [],
+    forms: [],
+    tags: [],
+    mnemonic_fa: null,
+    confusables: null,
+    is_active: true,
+  }));
+
+  const progressMap = new Map();
+  for (const w of words) {
+    const p = createInitialProgress(w.id);
+    p.status = 'review';
+    p.stability = 4.5;
+    p.last_review_at = '2026-12-22T10:00:00.000Z';
+    p.due_at = '2026-12-26T10:00:00.000Z';
+    progressMap.set(w.id, p);
+  }
+
+  const grammarPoints = [
+    {
+      id: 'gr_1',
+      course_id: 'en-fa',
+      season_id: 1,
+      cefr: 'A1',
+      title_fa: 'نکته اول',
+      explanation_fa: '',
+      examples: [],
+      drill_prompt_fa: '',
+      drill_sentence_before: '',
+      drill_sentence_after: '',
+      drill_answer: 'a',
+      drill_options: ['a', 'b', 'c'],
+    },
+    {
+      id: 'gr_2',
+      course_id: 'en-fa',
+      season_id: 1,
+      cefr: 'A1',
+      title_fa: 'نکته دوم',
+      explanation_fa: '',
+      examples: [],
+      drill_prompt_fa: '',
+      drill_sentence_before: '',
+      drill_sentence_after: '',
+      drill_answer: 'b',
+      drill_options: ['a', 'b', 'c'],
+    },
+  ];
+
+  const plan = evaluateLoadGovernor({
+    energy: 'normal',
+    dueCount: 0,
+    absenceDays: 0,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+
+  const s0 = buildSessionPlan({
+    sessionId: 'sess_a',
+    courseId: 'en-fa',
+    seasonId: 1,
+    learningDay: '2026-12-23',
+    energy: 'normal',
+    quietMode: 'normal',
+    plan,
+    words,
+    progressMap,
+    grammarPoints,
+    now,
+    showVulgar: false,
+    rotationSeed: 0,
+  });
+  const s1 = buildSessionPlan({
+    sessionId: 'sess_b',
+    courseId: 'en-fa',
+    seasonId: 1,
+    learningDay: '2026-12-23',
+    energy: 'normal',
+    quietMode: 'normal',
+    plan,
+    words,
+    progressMap,
+    grammarPoints,
+    now,
+    showVulgar: false,
+    rotationSeed: 1,
+  });
+
+  const w0 = s0.items.find((i) => i.kind === 'warmup_win')!;
+  const w1 = s1.items.find((i) => i.kind === 'warmup_win')!;
+  assert.notEqual(w0.word_id, w1.word_id);
+
+  const l0 = s0.items.find((i) => i.kind === 'listening_discriminate')!;
+  assert.notEqual(l0.word_id, w0.word_id);
+
+  const g0 = s0.items.find((i) => i.kind === 'grammar_drill')!;
+  const g1 = s1.items.find((i) => i.kind === 'grammar_drill')!;
+  assert.notEqual(g0.grammar_id, g1.grammar_id);
+});
+

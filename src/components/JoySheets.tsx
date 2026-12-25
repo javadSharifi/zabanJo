@@ -13,18 +13,17 @@ import { GlossyCrownSVG, StripedLiquidBar } from './JoyVisuals';
 // ---------------------------------------------------------------------------
 export interface ProgressMirrorSummary {
   wordsProduced: number;
-  storyCoverage: number;
+  leitnerDueCount: number;
   abilityText: string;
   isReturn: boolean;
   seasonTitle: string;
   seasonProgress: number;
-  nextStoryTitle?: string;
 }
 
 interface ProgressMirrorSheetProps {
   summary: ProgressMirrorSummary;
   onClose: () => void;
-  onGoToStory: () => void;
+  onGoToLeitner: () => void;
   onGoToday?: () => void;
   ctaLabel?: string;
 }
@@ -32,7 +31,7 @@ interface ProgressMirrorSheetProps {
 export const ProgressMirrorSheet: React.FC<ProgressMirrorSheetProps> = ({
   summary,
   onClose,
-  onGoToStory,
+  onGoToLeitner,
   onGoToday,
   ctaLabel = 'عالی، برگرد به امروز',
 }) => {
@@ -97,9 +96,9 @@ export const ProgressMirrorSheet: React.FC<ProgressMirrorSheetProps> = ({
               color: 'text-fuchsia-600 dark:text-fuchsia-300',
             },
             {
-              value: `${toFaDigits(summary.storyCoverage)}٪`,
-              unit: '',
-              label: 'پوشش داستان',
+              value: toFaDigits(summary.leitnerDueCount),
+              unit: 'کارت',
+              label: 'آماده در لایتنر',
               color: 'text-violet-600 dark:text-violet-300',
             },
             {
@@ -128,11 +127,11 @@ export const ProgressMirrorSheet: React.FC<ProgressMirrorSheetProps> = ({
 
         <button
           type="button"
-          onClick={onGoToStory}
+          onClick={onGoToLeitner}
           className="w-full cursor-pointer rounded-2xl p-3 flex items-center justify-between text-xs transition active:scale-[0.98] bg-violet-50 text-violet-800 dark:bg-violet-500/20 dark:text-violet-100 dark:border dark:border-violet-400/25"
         >
           <span className="font-bold text-right truncate">
-            کنجکاوی فردا: داستان «{summary.nextStoryTitle || 'یک صبح آرام در کافه'}»
+            مرور عبارات ذخیره‌شده در جعبهٔ لایتنر ({toFaDigits(summary.leitnerDueCount)} آماده)
           </span>
           <ChevronLeft className="w-4 h-4 shrink-0" />
         </button>
@@ -213,7 +212,7 @@ export const PhraseQueueSheet: React.FC<PhraseQueueSheetProps> = ({
         <div className="flex-1 overflow-y-auto no-scrollbar space-y-2.5">
           {activePhrases.length === 0 ? (
             <p className="text-center text-xs py-10 text-zinc-500 dark:text-zinc-400 leading-relaxed">
-              صف عبارت‌هایت خالی است؛ از بخش داستان یا جلسه روی عبارت‌های جذاب ضربه بزن.
+              صف عبارت‌هایت خالی است؛ از بخش لایتنر یا جلسه روی عبارت‌های جذاب ضربه بزن.
             </p>
           ) : (
             activePhrases.map((p) => {
@@ -306,10 +305,18 @@ export const QuickLevelCheckSheet: React.FC<QuickLevelCheckSheetProps> = ({
 }) => {
   const progressMap = useMemo(() => new Map(progressList.map((p) => [p.word_id, p])), [progressList]);
 
+  const [sampleSeed] = useState(() => Math.floor(Math.random() * 10000));
+
   const sampleWords = useMemo(() => {
     const active = words.filter((w) => w.is_active && !w.is_vulgar);
-    const pickByCefr = (cefr: string, fallbackIdx: number) =>
-      active.find((w) => w.cefr === cefr) ?? active[Math.min(fallbackIdx, Math.max(0, active.length - 1))];
+    const pickByCefr = (cefr: string, fallbackIdx: number) => {
+      const band = active.filter((w) => w.cefr === cefr);
+      if (band.length > 0) {
+        const windowSize = Math.max(1, Math.min(band.length, 40));
+        return band[sampleSeed % windowSize];
+      }
+      return active[Math.min(fallbackIdx, Math.max(0, active.length - 1))];
+    };
 
     const bands = [
       { label: '۱–۳۰۰ (A1)', target: pickByCefr('A1', 0) },
@@ -329,7 +336,7 @@ export const QuickLevelCheckSheet: React.FC<QuickLevelCheckSheetProps> = ({
         word: b.target,
         bandLabel: b.label,
       }));
-  }, [words]);
+  }, [words, sampleSeed]);
 
   const [checkedIds, setCheckedIds] = useState<number[]>(() =>
     sampleWords
