@@ -1,11 +1,12 @@
 import React, { useMemo } from 'react';
 import {
   BatteryCharging,
-  Check,
   ChevronLeft,
   Clock,
   Coffee,
   Feather,
+  Film,
+  Flame,
   HeartHandshake,
   Moon,
   Play,
@@ -16,11 +17,6 @@ import {
 } from 'lucide-react';
 import { NavTab } from '../../components/LiquidGlassNav';
 import {
-  AudioModePill,
-  BentoIconLevel,
-  BentoIconPhrases,
-  BentoIconSeason,
-  BentoIconStory,
   LiquidSeasonVessel,
   StripedLiquidBar,
   UserAvatarSVG,
@@ -53,6 +49,7 @@ interface TodayViewProps {
   onNavigate: (tab: NavTab) => void;
   onOpenPhrases: () => void;
   onOpenQuickLevel: () => void;
+  onOpenMovie: () => void;
 }
 
 const WEEKDAY_MAP: { jsDay: number; label: string }[] = [
@@ -80,28 +77,27 @@ export const TodayView: React.FC<TodayViewProps> = ({
   settings,
   currentSeason,
   energy,
-  quietMode,
   loadPlan,
   seasonWeek,
   seasonProgressPercent,
   resumableSession,
-  savedPhrasesCount,
   leitnerDueCount,
   leitnerTotalCount,
   isDark,
   isOnline,
   onEnergyChange,
-  onCycleQuietMode,
   onToggleTheme,
   onStartSession,
   onResumeSession,
   onNavigate,
-  onOpenPhrases,
-  onOpenQuickLevel,
+  onOpenMovie,
 }) => {
   const effectiveMinutes = Math.max(5, Math.round(loadPlan.timeBudgetSec / 60));
   const effectiveNewWords = loadPlan.maxNewWords;
   const isReturn = loadPlan.isReturnSession;
+  const resumableMinutes = resumableSession
+    ? Math.max(5, Math.round(resumableSession.time_budget_sec / 60))
+    : null;
 
   const weekDays = useMemo(() => {
     const now = new Date();
@@ -144,7 +140,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Top Header: Avatar + Warm Greeting + AudioModePill + Theme Toggle */}
+      {/* Top Header: Avatar + Warm Greeting + Theme Toggle */}
       <header className="joy-enter flex items-center justify-between gap-2 pt-1">
         <div className="flex items-center gap-3 min-w-0">
           <div className="relative shrink-0">
@@ -168,7 +164,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <AudioModePill quietMode={quietMode} onCycle={onCycleQuietMode} compact />
           <button
             type="button"
             onClick={onToggleTheme}
@@ -269,7 +264,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 <div
                   className={`w-9 h-9 rounded-full flex items-center justify-center transition-all duration-300 ${
                     d.status === 'done'
-                      ? 'bg-gradient-to-br from-fuchsia-500 to-violet-500 text-white shadow-[0_6px_14px_rgba(192,38,211,0.35)]'
+                      ? 'bg-gradient-to-t from-orange-600 via-amber-500 to-yellow-300 text-white joy-flame-badge'
                       : d.status === 'today'
                       ? 'bg-fuchsia-50 border-2 border-fuchsia-400 text-fuchsia-600 dark:bg-fuchsia-500/20 dark:border-fuchsia-400 dark:text-fuchsia-200'
                       : d.status === 'rest'
@@ -279,7 +274,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       : 'bg-zinc-100 text-zinc-400 dark:bg-white/[0.07] dark:text-zinc-400'
                   }`}
                 >
-                  {d.status === 'done' && <Check className="w-4 h-4 stroke-[3]" />}
+                  {d.status === 'done' && (
+                    <Flame
+                      className="w-5 h-5 fill-white/95 text-orange-100 joy-flame drop-shadow-[0_1px_2px_rgba(234,88,12,0.65)]"
+                      style={{ animationDelay: `${idx * 0.18}s` }}
+                    />
+                  )}
                   {d.status === 'today' && <span className="w-2.5 h-2.5 rounded-full bg-fuchsia-400 animate-pulse" />}
                   {d.status === 'rest' && <Feather className="w-3.5 h-3.5" />}
                   {d.status === 'away' && <span className="w-2 h-2 rounded-full bg-amber-400" />}
@@ -377,7 +377,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 : 'شروع جلسهٔ امروز'}
             </div>
             <div className="text-[11px] text-white/90 font-medium mt-0.5 truncate">
-              شروع با یک برد ۳ ثانیه‌ای آسان · {toFaDigits(effectiveMinutes)} دقیقه
+              {resumableSession
+                ? `ادامه از مرحلهٔ ${toFaDigits(resumableSession.current_index + 1)} از ${toFaDigits(resumableSession.items.length)} · ${toFaDigits(resumableMinutes ?? effectiveMinutes)} دقیقه`
+                : `شروع با یک برد ۳ ثانیه‌ای آسان · ${toFaDigits(effectiveMinutes)} دقیقه`}
             </div>
           </div>
         </div>
@@ -385,95 +387,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
           <ChevronLeft className="w-5 h-5" />
         </div>
       </button>
-
-      {/* BENTO GRID (2-col on mobile, 4-col on md+) */}
-      <section className="joy-enter joy-delay-4 grid grid-cols-2 md:grid-cols-4 gap-3">
-        <button
-          type="button"
-          onClick={() => onNavigate('leitner')}
-          className="joy-card group rounded-[26px] p-4 text-right flex flex-col justify-between min-h-[128px] transition-all duration-300 active:scale-[0.96] hover:-translate-y-0.5"
-        >
-          <div>
-            <h3 className="text-sm font-extrabold">جعبهٔ لایتنر</h3>
-            <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400 tabular-nums">
-              {leitnerDueCount > 0
-                ? `${toFaDigits(leitnerDueCount)} کارت آمادهٔ مرور`
-                : `${toFaDigits(leitnerTotalCount)} کارت در ۵ جعبه`}
-            </p>
-          </div>
-          <div className="flex items-end justify-between mt-3">
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:bg-orange-500/22 dark:text-orange-200">
-              ۵ جعبه
-            </span>
-            <div className="joy-float group-hover:scale-110 transition duration-300">
-              <BentoIconStory />
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenPhrases}
-          className="joy-card group rounded-[26px] p-4 text-right flex flex-col justify-between min-h-[128px] transition-all duration-300 active:scale-[0.96] hover:-translate-y-0.5"
-        >
-          <div>
-            <h3 className="text-sm font-extrabold">صف عبارت‌ها</h3>
-            <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400 tabular-nums">
-              {toFaDigits(savedPhrasesCount)} از ۳۰ جای فعال
-            </p>
-          </div>
-          <div className="flex items-end justify-between mt-3">
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-500/12 text-violet-700 dark:bg-violet-500/22 dark:text-violet-200">
-              صف کنترل‌شده
-            </span>
-            <div className="joy-float-slow group-hover:scale-110 transition duration-300">
-              <BentoIconPhrases />
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenQuickLevel}
-          className="joy-card group rounded-[26px] p-4 text-right flex flex-col justify-between min-h-[128px] transition-all duration-300 active:scale-[0.96] hover:-translate-y-0.5"
-        >
-          <div>
-            <h3 className="text-sm font-extrabold">لبهٔ دانش من</h3>
-            <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400">
-              تست ۲ دقیقه‌ای اختیاری
-            </p>
-          </div>
-          <div className="flex items-end justify-between mt-3">
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/12 text-sky-700 dark:bg-sky-500/22 dark:text-sky-200">
-              تطبیقی
-            </span>
-            <div className="joy-float-slow group-hover:scale-110 transition duration-300">
-              <BentoIconLevel />
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('progress')}
-          className="joy-card group rounded-[26px] p-4 text-right flex flex-col justify-between min-h-[128px] transition-all duration-300 active:scale-[0.96] hover:-translate-y-0.5"
-        >
-          <div>
-            <h3 className="text-sm font-extrabold">مسیر فصل {toFaDigits(currentSeason.id)}</h3>
-            <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400 truncate">
-              هفتهٔ ۴: تثبیت آرام
-            </p>
-          </div>
-          <div className="flex items-end justify-between mt-3">
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/22 dark:text-emerald-200 tabular-nums">
-              {toFaDigits(settings.return_days_count)} برگشت موفق
-            </span>
-            <div className="joy-float group-hover:scale-110 transition duration-300">
-              <BentoIconSeason />
-            </div>
-          </div>
-        </button>
-      </section>
 
       {/* Leitner Quick Review Bar */}
       <button
@@ -484,10 +397,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
         <div className="space-y-2 flex-1">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold truncate">
-              مرور ذخیره‌شده‌ها در جعبهٔ لایتنر
+              مرور جعبهٔ لایتنر
             </span>
-            <span className="text-[11px] font-bold text-fuchsia-600 dark:text-fuchsia-300 whitespace-nowrap tabular-nums">
-              {toFaDigits(leitnerDueCount)} آماده / {toFaDigits(leitnerTotalCount)} کل
+            <span className="text-[11px] font-bold text-violet-600 dark:text-violet-300 whitespace-nowrap tabular-nums">
+              {toFaDigits(leitnerDueCount)} آماده از {toFaDigits(leitnerTotalCount)} کارت
             </span>
           </div>
           <StripedLiquidBar
@@ -498,6 +411,28 @@ export const TodayView: React.FC<TodayViewProps> = ({
             }
             height="h-2.5"
           />
+        </div>
+      </button>
+
+      {/* Local Movie Player Dashboard Card */}
+      <button
+        type="button"
+        onClick={onOpenMovie}
+        className="joy-enter joy-delay-5 joy-card group w-full text-right cursor-pointer rounded-[24px] p-4 flex items-center justify-between gap-3 transition active:scale-[0.98] hover:border-violet-300/70 dark:hover:border-violet-400/40"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-violet-600 via-fuchsia-500 to-indigo-500 text-white flex items-center justify-center shadow-md shadow-violet-500/25 shrink-0 group-hover:scale-105 transition">
+            <Film className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs font-extrabold truncate">نمایش فیلم با زیرنویس دوزبانه</p>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+              فایل لوکال یا لینک · زیرنویس فارسی و زبان اصلی · کلمه‌های جدید بنفش
+            </p>
+          </div>
+        </div>
+        <div className="w-8 h-8 rounded-full bg-zinc-100 dark:bg-white/10 flex items-center justify-center shrink-0 group-hover:-translate-x-0.5 transition">
+          <ChevronLeft className="w-4 h-4 text-zinc-500 dark:text-zinc-300" />
         </div>
       </button>
     </div>

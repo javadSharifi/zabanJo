@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
   Eye,
   EyeOff,
   Headphones,
+  Mic,
+  MicOff,
   Pause,
   RotateCcw,
   Shield,
@@ -21,7 +23,8 @@ import {
   TappableEnglishSentence,
 } from '../../components/JoyVisuals';
 import { LookupTermRequest } from '../../components/WordDetailSheet';
-import { getLearningDay } from '../../domain/dayBoundary';
+import { YarnVideoButton } from '../../components/YarnVideoButton';
+import { diffLearningDays, getLearningDay } from '../../domain/dayBoundary';
 import {
   createInitialProgress,
   deferWordManual,
@@ -33,6 +36,9 @@ import {
   shouldContinueAddingNewWord,
   transformExerciseForQuietMode,
 } from '../../domain/sessionPlanner';
+import { resolveCourseLangTag } from '../../domain/courses';
+import { evaluateSpokenAttempt } from '../../domain/speechMatch';
+import { requestMicrophonePermission } from '../../services/permissions';
 import {
   recordSessionCompletion,
   saveProgressAndEvent,
@@ -44,6 +50,7 @@ import {
   playPronunciation,
   playRewardChime,
   preloadWordAudio,
+  stopActivePlayback,
   triggerHaptic,
 } from '../../services/audio';
 import {
@@ -94,6 +101,8 @@ const KIND_STAGE_LABEL: Record<SessionExerciseKind, string> = {
   recognition: 'تشخیص سریع',
   listening_discriminate: 'شنیدن و تشخیص',
   cloze: 'تولید فعال',
+  spelling: 'تمرین املا',
+  speaking: 'تلفظ با میکروفون',
   mastered_check: 'چک ماندگاری',
   sentence_order: 'ساخت جمله',
   shadowing: 'سایه‌زنی زنده',
@@ -153,6 +162,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [warmupPickedId, setWarmupPickedId] = useState<number | null>(null);
   const [showMeaning, setShowMeaning] = useState(true);
   const [typedInput, setTypedInput] = useState('');
+  const [showSpellingHint, setShowSpellingHint] = useState(false);
   const [selectedOrderTokens, setSelectedOrderTokens] = useState<string[]>([]);
   const [availableTokens, setAvailableTokens] = useState<string[]>([]);
   const [personalNoteSentence, setPersonalNoteSentence] = useState('');
@@ -164,6 +174,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [shadowDone, setShadowDone] = useState(false);
   const [ipaChoiceIdx, setIpaChoiceIdx] = useState<number | null>(null);
+  const [isListeningMic, setIsListeningMic] = useState(false);
+  const [micTranscript, setMicTranscript] = useState('');
+  const [micError, setMicError] = useState<string | null>(null);
+  const recognitionRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
+  const lastAutoPlayedItemRef = useRef<string | null>(null);
   const [showSummary, setShowSummary] = useState(
     initialSession.status === 'completed' || initialSession.status === 'partial_completed'
   );
@@ -192,16 +207,30 @@ export const SessionView: React.FC<SessionViewProps> = ({
     setWarmupPickedId(null);
     setShowMeaning(true);
     setTypedInput('');
+    setShowSpellingHint(false);
     setShowDeferMenu(false);
     setShowStubbornModal(false);
     setAudioFallbackNote(null);
     setMissionSelfDraft('');
     setShadowDone(false);
     setIpaChoiceIdx(null);
+    setMicTranscript('');
+    setMicError(null);
+    setIsListeningMic(false);
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // ignore abort error
+      }
+      recognitionRef.current = null;
+    }
     setItemStartTime(Date.now());
 
+    stopActivePlayback();
     let active = true;
     if (currentItem.word_id) {
+      setHydrated((prev) => (prev && prev.word.id === currentItem.word_id ? prev : null));
       void getWordHydrated(currentItem.word_id).then((res) => {
         if (!active) return;
         setHydrated(res);
@@ -269,6 +298,180 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const playChime = (type: 'step' | 'miss' | 'complete' | 'upgrade', comboCount = combo) => {
     if (!soundEffects) return;
     playRewardChime(type, comboCount, session.quiet_mode);
+  };
+
+  // Auto-play pronunciation once whenever the CURRENT item's hydrated word is ready
+  useEffect(() => {
+    if (!currentItem || !hydrated || showSummary) return;
+    if (hydrated.word.id !== currentItem.word_id) return;
+    if (session.quiet_mode === 'silent') return;
+    // Don't spoil cloze / mastered_check missing word answers
+    if (currentItem.kind === 'cloze' || currentItem.kind === 'mastered_check') return;
+    if (lastAutoPlayedItemRef.current === currentItem.id) return;
+    lastAutoPlayedItemRef.current = currentItem.id;
+
+    const textToPlay =
+      currentItem.kind === 'speaking' || currentItem.kind === 'shadowing'
+        ? hydrated.examples[0]?.en ?? hydrated.word.word
+        : hydrated.word.word;
+    if (!textToPlay) return;
+    void handlePlayWord(textToPlay);
+  }, [currentItem?.id, currentItem?.word_id, hydrated?.word.id, showSummary, session.quiet_mode]);
+
+  const stopMicRecognition = () => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    setIsListeningMic(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleStartMicCheck = async (targetWord: WordRecord, exampleSentence: string) => {
+    if (isListeningMic) {
+      stopMicRecognition();
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setMicError('این مرورگر از تشخیص گفتار پشتیبانی نمی‌کند؛ می‌توانی بلند تکرار کنی و ادامه دهی.');
+      return;
+    }
+
+    setMicError(null);
+    setMicTranscript('');
+    // Stop any playing pronunciation before requesting/opening the microphone
+    stopActivePlayback();
+
+    const perm = await requestMicrophonePermission();
+    if (perm === 'denied') {
+      setMicError('دسترسی به میکروفون رد شده است. از نوار آدرس مرورگر (آیکون قفل) اجازهٔ میکروفون را فعال کن.');
+      return;
+    }
+    if (perm === 'no_device') {
+      setMicError('میکروفونی روی دستگاه پیدا نشد؛ می‌توانی بلند بخوانی و دستی ادامه دهی.');
+      return;
+    }
+    if (perm === 'unsupported') {
+      setMicError('در این مرورگر امکان دسترسی به میکروفون وجود ندارد (برای تست نیاز به HTTPS یا localhost است).');
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.lang = resolveCourseLangTag(session.course_id, activeAccent);
+    rec.interimResults = false;
+    rec.maxAlternatives = 3;
+    recognitionRef.current = rec;
+
+    rec.onresult = (ev) => {
+      const firstGroup = ev.results?.[0];
+      let bestTranscript = '';
+      let bestEval = { matched: false, wordFound: false, similarity: 0 };
+      const altCount = firstGroup?.length ?? 0;
+      for (let i = 0; i < altCount; i++) {
+        const candidate = firstGroup[i]?.transcript?.trim() ?? '';
+        if (!candidate) continue;
+        const evalRes = evaluateSpokenAttempt(
+          candidate,
+          targetWord.word,
+          exampleSentence,
+          targetWord.forms
+        );
+        if (!bestTranscript || evalRes.similarity > bestEval.similarity) {
+          bestTranscript = candidate;
+          bestEval = evalRes;
+        }
+        if (evalRes.matched) break;
+      }
+      setMicTranscript(bestTranscript);
+      setIsListeningMic(false);
+      recognitionRef.current = null;
+
+      setCardAnswered(true);
+      setCardResult({
+        correct: bestEval.matched,
+        message: bestEval.matched
+          ? `آفرین! تلفظ «${targetWord.word}» درست تشخیص داده شد.`
+          : `نزدیک بود! دوباره بشنو و روی «${targetWord.word}» تمرکز کن.`,
+      });
+      if (bestEval.matched) {
+        playChime('step', combo);
+        setCombo((c) => c + 1);
+      } else {
+        playChime('miss', 0);
+        setCombo(0);
+      }
+    };
+
+    rec.onerror = (ev) => {
+      setIsListeningMic(false);
+      recognitionRef.current = null;
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        setMicError('دسترسی به میکروفون داده نشد. از تنظیمات مرورگر اجازه بده یا دستی ادامه بده.');
+      } else if (ev.error === 'audio-capture') {
+        setMicError('میکروفون در دسترس نیست یا برنامهٔ دیگری آن را اشغال کرده است.');
+      } else if (ev.error === 'network') {
+        setMicError('سرویس تشخیص گفتار در دسترس نیست (اینترنت را بررسی کن یا دستی ادامه بده).');
+      } else if (ev.error === 'no-speech') {
+        setMicError('صدایی شنیده نشد؛ دوباره روی میکروفون بزن و واضح‌تر بخون.');
+      } else {
+        setMicError('تشخیص صدا انجام نشد؛ می‌توانی دوباره امتحان کنی یا ادامه دهی.');
+      }
+    };
+
+    rec.onend = () => {
+      setIsListeningMic(false);
+      recognitionRef.current = null;
+    };
+
+    try {
+      setIsListeningMic(true);
+      rec.start();
+    } catch {
+      setIsListeningMic(false);
+      recognitionRef.current = null;
+      setMicError('شروع میکروفون ممکن نشد؛ دوباره تلاش کن.');
+    }
   };
 
   const handlePlayWord = async (textOverride?: string, locOverride?: AccentLocale) => {
@@ -363,7 +566,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
       !params.deferredDays &&
       !params.parkedStubborn
     ) {
-      const base = hydrated.progress ?? createInitialProgress(hydrated.word.id);
+      const base =
+        hydrated.progress ??
+        createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
       const updatedProgress =
         currentItem.kind === 'mastered_check'
           ? resolveMasteredCheck(
@@ -396,7 +601,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
       });
     }
 
-    const updatedItems = session.items.map((it, idx) =>
+    const rawUpdatedItems = session.items.map((it, idx) =>
       idx === session.current_index
         ? {
             ...it,
@@ -410,6 +615,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
           }
         : it
     );
+    // If user marked a word as "mastered_skip" mid-session, also drop any later queued cards (e.g. spelling) for that same word.
+    const updatedItems =
+      params.skippedMastered && currentItem.word_id
+        ? rawUpdatedItems.filter(
+            (it, idx) => idx <= session.current_index || it.word_id !== currentItem.word_id
+          )
+        : rawUpdatedItems;
 
     const nextIndex = session.current_index + 1;
     const nextItem = updatedItems[nextIndex];
@@ -482,7 +694,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const handleMasteredSkipInstant = async () => {
     if (!hydrated) return;
     const now = new Date();
-    const base = hydrated.progress ?? createInitialProgress(hydrated.word.id);
+    const base =
+      hydrated.progress ??
+      createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
     const skipped = markMasteredSkip(base, now, settings.rest_days, settings.day_boundary_hour);
     await saveProgressAndEvent(skipped, {
       id: `ev_skip_${Date.now()}_${hydrated.word.id}`,
@@ -507,7 +721,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const handleManualDefer = async (days: 7 | 14 | 30) => {
     if (!hydrated) return;
     const now = new Date();
-    const base = hydrated.progress ?? createInitialProgress(hydrated.word.id);
+    const base =
+      hydrated.progress ??
+      createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
     const { updated, previousSnapshot } = deferWordManual(
       base,
       days,
@@ -539,7 +755,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   const handleParkStubborn = async () => {
     if (!hydrated) return;
-    const base = hydrated.progress ?? createInitialProgress(hydrated.word.id);
+    const base =
+      hydrated.progress ??
+      createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
     await saveProgressAndEvent({
       ...base,
       status: 'parked',
@@ -586,6 +804,43 @@ export const SessionView: React.FC<SessionViewProps> = ({
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
+  const word = hydrated?.word;
+  const ratingPreviews = useMemo(() => {
+    if (!word || !currentItem) return null;
+    const now = new Date();
+    const todayStr = getLearningDay(now, settings.day_boundary_hour);
+    const baseProgress =
+      hydrated?.progress ??
+      createInitialProgress(word.id, word.course_id || session.course_id);
+    const formatPreview = (rating: FsrsRating): string => {
+      const next = scheduleFsrs(
+        baseProgress,
+        rating,
+        currentItem.skill,
+        now,
+        settings.rest_days,
+        settings.day_boundary_hour
+      );
+      if (next.status === 'parked' || !next.due_at) return 'توقف موقت';
+      const days = Math.max(
+        1,
+        diffLearningDays(todayStr, getLearningDay(new Date(next.due_at), settings.day_boundary_hour))
+      );
+      if (days === 1) return 'فردا';
+      if (days >= 30) {
+        const months = Math.round(days / 30);
+        return `~${toFaDigits(months)} ماه`;
+      }
+      return `${toFaDigits(days)} روز`;
+    };
+    return {
+      1: formatPreview(1),
+      2: formatPreview(2),
+      3: formatPreview(3),
+      4: formatPreview(4),
+    } as Record<FsrsRating, string>;
+  }, [word, hydrated?.progress, currentItem, session.course_id, settings.day_boundary_hour, settings.rest_days]);
+
   if (showSummary) {
     return (
       <div className="min-h-[100dvh] w-full flex items-center justify-center p-4">
@@ -615,7 +870,6 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const progressPct = Math.round(
     ((session.current_index + 1) / Math.max(1, session.items.length)) * 100
   );
-  const word = hydrated?.word;
   const activePron = hydrated ? hydrated.pronunciations[activeAccent] : null;
   const fallbackPron = hydrated
     ? hydrated.pronunciations[activeAccent === 'us' ? 'uk' : 'us']
@@ -685,10 +939,10 @@ export const SessionView: React.FC<SessionViewProps> = ({
       </div>
 
       {/* Main Single-Task Body */}
-      <div className="flex-1 py-2 flex flex-col justify-between sm:justify-center gap-4 sm:gap-6">
+      <div className="flex-1 py-2 flex flex-col justify-start sm:justify-center gap-4 sm:gap-5">
         {/* ==================== 1. WARMUP 3-SECOND EASY WIN ==================== */}
         {currentItem.kind === 'warmup_win' && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 sm:flex-none flex flex-col justify-between gap-4 sm:gap-5">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4 sm:gap-5">
             <div className="joy-card rounded-[30px] p-6 relative overflow-hidden">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold mb-4 bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200">
                 <Sparkles className="w-3.5 h-3.5" />
@@ -723,6 +977,19 @@ export const SessionView: React.FC<SessionViewProps> = ({
               <p className="text-center text-xs mt-2 text-zinc-500 dark:text-zinc-400">
                 معنی این واژهٔ آشنا کدام است؟
               </p>
+
+              <div className="flex justify-center mt-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playChime('step', combo);
+                    void handleMasteredSkipInstant();
+                  }}
+                  className="px-3.5 py-2 rounded-2xl text-[11px] font-extrabold transition active:scale-95 bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200 dark:border dark:border-emerald-400/25"
+                >
+                  اینو کاملاً بلدم (دیگه نیار)
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3 pb-2">
@@ -769,7 +1036,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
         {/* ==================== 2. ENRICHED NEW WORD INTRO CARD ==================== */}
         {currentItem.kind === 'new_word_intro' && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             <div className="joy-card rounded-[32px] overflow-hidden relative">
               {/* Top Gradient Scene Header */}
               <div className={`relative h-36 bg-gradient-to-br ${headerGradient} p-4 flex flex-col justify-between`}>
@@ -911,6 +1178,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   </div>
                 )}
 
+                <YarnVideoButton word={word.word} />
+
                 {/* Signature Control Strip */}
                 <div className="grid grid-cols-3 gap-2 pt-1">
                   <button
@@ -937,7 +1206,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                     onClick={() => setShowStubbornModal(true)}
                     className="py-2.5 px-2 rounded-2xl text-[11px] font-extrabold transition active:scale-95 bg-amber-500/12 text-amber-700 dark:bg-amber-500/20 dark:text-amber-200 dark:border dark:border-amber-400/25"
                   >
-                    الان نه (لجوج)
+                    الان نه (سخت)
                   </button>
                 </div>
 
@@ -984,7 +1253,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
         {/* ==================== 3. RECOGNITION & LISTENING ==================== */}
         {(currentItem.kind === 'recognition' || currentItem.kind === 'listening_discriminate') && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             <div className="joy-card rounded-[30px] p-6 space-y-5">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-violet-500/12 text-violet-700 dark:bg-violet-500/22 dark:text-violet-200">
@@ -1072,7 +1341,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
         {/* ==================== 4. CLOZE & MASTERED CHECK ==================== */}
         {(currentItem.kind === 'cloze' || currentItem.kind === 'mastered_check') && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             {(() => {
               const ex = hydrated?.examples[0] ?? {
                 en: `We use ${word.word} in daily life.`,
@@ -1155,9 +1424,221 @@ export const SessionView: React.FC<SessionViewProps> = ({
           </div>
         )}
 
+        {/* ==================== 4B. SPELLING PRACTICE (MEANING -> TYPE WORD) ==================== */}
+        {currentItem.kind === 'spelling' && word && (
+          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+            <div className="joy-card rounded-[30px] p-6 space-y-5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>تمرین املای کلمه</span>
+                </span>
+                {word.part_of_speech.length > 0 && (
+                  <span className="font-en text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                    {word.part_of_speech.join(' · ')}
+                  </span>
+                )}
+              </div>
+
+              <div className="text-center py-3 space-y-2.5">
+                <p className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                  املای این معنی را بنویس:
+                </p>
+                <h2 className="text-2xl sm:text-3xl font-black tracking-tight">
+                  {word.translation_fa}
+                </h2>
+                {showSpellingHint && (
+                  <p dir="ltr" className="font-en text-sm font-extrabold tracking-widest text-violet-600 dark:text-fuchsia-300">
+                    {word.word[0]}
+                    {word.word
+                      .slice(1)
+                      .replace(/[^\s-]/g, ' _ ')}
+                    <span className="text-xs font-semibold text-zinc-500 dark:text-zinc-400 ml-2">
+                      ({word.word.length} حرف)
+                    </span>
+                  </p>
+                )}
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  {session.quiet_mode !== 'silent' && (
+                    <button
+                      type="button"
+                      onClick={() => void handlePlayWord(word.word)}
+                      className="joy-glass inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-bold active:scale-90 transition"
+                    >
+                      <Volume2 className="w-3.5 h-3.5 text-violet-600 dark:text-fuchsia-300" />
+                      <span>پخش تلفظ</span>
+                    </button>
+                  )}
+                  {!showSpellingHint && !cardAnswered && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSpellingHint(true)}
+                      className="px-3.5 py-2 rounded-full text-xs font-bold transition active:scale-95 bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-white/10 dark:text-zinc-200"
+                    >
+                      راهنما (حرف اول)
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!cardAnswered && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const normalized = typedInput.trim().toLowerCase();
+                    if (!normalized) return;
+                    const accepted = [
+                      word.word.toLowerCase(),
+                      ...word.forms.map((f) => f.toLowerCase()),
+                    ];
+                    const ok = accepted.includes(normalized);
+                    setCardAnswered(true);
+                    setCardResult({
+                      correct: ok,
+                      message: ok
+                        ? `آفرین! املای «${word.word}» کاملاً درست است.`
+                        : `املای درست: ${word.word}`,
+                    });
+                    if (ok) {
+                      playChime('step', combo);
+                      setCombo((c) => c + 1);
+                    } else {
+                      playChime('miss', 0);
+                      setCombo(0);
+                    }
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    type="text"
+                    dir="ltr"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    value={typedInput}
+                    onChange={(e) => setTypedInput(e.target.value)}
+                    placeholder="Type the spelling..."
+                    className="font-en flex-1 rounded-2xl px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-violet-500 bg-zinc-100 text-zinc-900 placeholder-zinc-400 dark:bg-white/10 dark:text-white dark:border dark:border-white/10"
+                  />
+                  <button
+                    type="submit"
+                    className="px-5 py-3 rounded-2xl bg-gradient-to-l from-violet-600 to-fuchsia-500 text-white text-xs font-extrabold whitespace-nowrap shrink-0 active:scale-95 transition"
+                  >
+                    بررسی
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== 4C. SPEAKING / MICROPHONE PRONUNCIATION CHECK ==================== */}
+        {currentItem.kind === 'speaking' && word && (
+          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+            {(() => {
+              const ex = hydrated?.examples[0] ?? {
+                en: `I use ${word.word} every day.`,
+                fa: word.translation_fa,
+              };
+              return (
+                <div className="joy-card rounded-[30px] p-6 space-y-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-sky-500/12 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200">
+                      <Mic className="w-3.5 h-3.5" />
+                      <span>تلفظ و خواندن با میکروفون</span>
+                    </span>
+                    <span className="font-en text-xs font-extrabold text-violet-700 dark:text-violet-300">
+                      {word.word}
+                    </span>
+                  </div>
+
+                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+                    جملهٔ زیر را با صدای بلند بخوان تا بررسی کنیم کلمهٔ{' '}
+                    <strong dir="ltr" className="font-en text-zinc-900 dark:text-white">
+                      {word.word}
+                    </strong>{' '}
+                    را درست تلفظ کرده‌ای یا نه:
+                  </p>
+
+                  <div className="rounded-2xl p-4 border text-center space-y-2 bg-gradient-to-br from-sky-500/8 to-violet-500/8 border-sky-400/20 dark:from-sky-500/14 dark:to-violet-500/14 dark:border-sky-400/25">
+                    <p dir="ltr" className="font-en text-lg font-extrabold leading-relaxed">
+                      <TappableEnglishSentence
+                        text={ex.en}
+                        knownWordsSet={knownWordsSet}
+                        onLookupWord={(clean, display) => onLookupTerm({ term: clean, display })}
+                      />
+                    </p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400">{ex.fa}</p>
+                    {session.quiet_mode !== 'silent' && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePlayWord(ex.en)}
+                        className="joy-glass mt-1 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold active:scale-90 transition"
+                      >
+                        <Volume2 className="w-3.5 h-3.5 text-violet-600 dark:text-violet-300" />
+                        <span>شنیدن دوباره</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleStartMicCheck(word, ex.en)}
+                      aria-label={isListeningMic ? 'توقف ضبط' : 'شروع صحبت با میکروفون'}
+                      className={`w-20 h-20 rounded-full flex flex-col items-center justify-center gap-1 text-white shadow-lg transition active:scale-90 ${
+                        isListeningMic
+                          ? 'bg-rose-500 shadow-rose-500/40 animate-pulse ring-4 ring-rose-400/35'
+                          : 'bg-gradient-to-br from-sky-500 to-indigo-600 shadow-indigo-500/35'
+                      }`}
+                    >
+                      {isListeningMic ? <MicOff className="w-7 h-7" /> : <Mic className="w-7 h-7" />}
+                      <span className="text-[10px] font-bold">
+                        {isListeningMic ? 'گوش می‌دهم' : 'شروع صحبت'}
+                      </span>
+                    </button>
+
+                    {micTranscript && (
+                      <p className="text-xs text-zinc-600 dark:text-zinc-300 text-center">
+                        شنیده شد:{' '}
+                        <span dir="ltr" className="font-en font-bold text-zinc-900 dark:text-white">
+                          "{micTranscript}"
+                        </span>
+                      </p>
+                    )}
+
+                    {micError && (
+                      <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 text-center leading-relaxed">
+                        {micError}
+                      </p>
+                    )}
+
+                    {!cardAnswered && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCardAnswered(true);
+                          setCardResult({
+                            correct: true,
+                            message: 'تمرین تلفظ ثبت شد — آفرین که با صدای بلند خوندی!',
+                          });
+                        }}
+                        className="text-[11px] font-bold text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-white underline underline-offset-4"
+                      >
+                        میکروفون ندارم · بلند خوندم و ادامه می‌دم
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
+
         {/* ==================== 5. SHADOWING (LIVE, NO RECORDING) ==================== */}
         {currentItem.kind === 'shadowing' && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             <div className="joy-card rounded-[30px] p-6 space-y-5">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-fuchsia-500/12 text-fuchsia-700 dark:bg-fuchsia-500/22 dark:text-fuchsia-200">
@@ -1228,7 +1709,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
         {/* ==================== 6. SENTENCE ORDER CHIP BUILDER ==================== */}
         {currentItem.kind === 'sentence_order' && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             <div className="joy-card rounded-[30px] p-5 space-y-5">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-violet-500/15 text-violet-700 dark:bg-violet-500/22 dark:text-violet-200">
@@ -1322,7 +1803,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
         {/* ==================== 7. SILENT IPA RECOGNITION ==================== */}
         {currentItem.kind === 'quiet_syllable_ipa' && word && (
-          <div key={currentItem.id} className="joy-enter flex-1 flex flex-col justify-between gap-4">
+          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             <div className="joy-card rounded-[30px] p-6 space-y-5">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-amber-500/15 text-amber-800 dark:bg-amber-500/22 dark:text-amber-200">
                 <VolumeX className="w-3.5 h-3.5" />
@@ -1378,7 +1859,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 درمان متفاوت برای «{word.word}»
               </p>
               <p className="text-[11px] text-zinc-600 dark:text-zinc-300">
-                وقتی کلمه‌ای لجوج است، با یک زاویهٔ تازه برمی‌گردد
+                وقتی کلمه‌ای سخت است، با یک زاویهٔ تازه برمی‌گردد
               </p>
               {confusableWord && (
                 <p className="text-xs pt-1">
@@ -1525,7 +2006,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
           </div>
         )}
 
-        {/* Calm Feedback & FSRS 4-Button Rating Bar */}
+        {/* Calm Feedback + Automatic FSRS Scheduling (Single Continue Button) */}
         {cardAnswered && cardResult && (
           <div className="joy-pop space-y-3 pt-1">
             <div
@@ -1538,52 +2019,26 @@ export const SessionView: React.FC<SessionViewProps> = ({
               {cardResult.message}
             </div>
 
-            {word && currentItem.kind !== 'stubborn_treatment' && currentItem.kind !== 'mission_wrap' ? (
-              <div className="space-y-2">
-                <p className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400 px-1">
-                  چقدر راحت یادت اومد؟
-                </p>
-                <div className="grid grid-cols-4 gap-2">
-                  {([
-                    { rating: 1, label: 'یادم نیامد' },
-                    { rating: 2, label: 'سخت' },
-                    { rating: 3, label: 'خوب' },
-                    { rating: 4, label: 'آسان' },
-                  ] as { rating: FsrsRating; label: string }[]).map((b) => (
-                    <button
-                      key={b.rating}
-                      type="button"
-                      onClick={() =>
-                        void commitItemAndAdvance({
-                          rating: b.rating,
-                          isCorrect: b.rating >= 2,
-                          produced: currentItem.skill === 'production',
-                        })
-                      }
-                      className="joy-card py-3 rounded-2xl text-xs font-extrabold hover:border-violet-400 active:scale-95 transition"
-                    >
-                      {b.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() =>
-                  void commitItemAndAdvance({
-                    rating: cardResult.correct ? 3 : 2,
-                    isCorrect: cardResult.correct,
-                    produced: true,
-                  })
-                }
-                className="joy-shimmer-btn relative overflow-hidden w-full py-4 rounded-[24px] bg-gradient-to-l from-violet-600 to-fuchsia-500 text-white font-extrabold text-sm shadow-[0_12px_28px_rgba(168,85,247,0.42)] active:scale-[0.98] transition"
-              >
-                {session.current_index >= session.items.length - 1
-                  ? 'پایان جلسه و دیدن آینهٔ پیشرفت'
-                  : 'ادامه'}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                const autoRating: FsrsRating = cardResult.correct
+                  ? currentItem.kind === 'spelling' && showSpellingHint
+                    ? 2
+                    : 3
+                  : 1;
+                void commitItemAndAdvance({
+                  rating: autoRating,
+                  isCorrect: cardResult.correct,
+                  produced: currentItem.skill === 'production',
+                });
+              }}
+              className="w-full py-4 rounded-[24px] bg-gradient-to-l from-violet-600 to-indigo-600 text-white font-extrabold text-sm shadow-[0_10px_24px_rgba(99,102,241,0.32)] active:scale-[0.98] transition"
+            >
+              {session.current_index >= session.items.length - 1
+                ? 'پایان جلسه و دیدن آینهٔ پیشرفت'
+                : 'ادامه'}
+            </button>
           </div>
         )}
       </div>
@@ -1603,7 +2058,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
               <div>
                 <h3 className="text-base font-extrabold">درمان متفاوت برای «{word.word}»</h3>
                 <p className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400">
-                  وقتی کلمه‌ای لجوج است، با یک زاویهٔ تازه برمی‌گردد
+                  وقتی کلمه‌ای سخت است، با یک زاویهٔ تازه برمی‌گردد
                 </p>
               </div>
               <button

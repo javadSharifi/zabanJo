@@ -67,6 +67,10 @@ export function setActiveAudioCourse(config: {
   }
 }
 
+export function setEnglishVoicePreference(voice: EnglishKittenVoiceId): void {
+  activeAudioCourse = { ...activeAudioCourse, englishVoice: voice };
+}
+
 export function setItalianVoicePreference(voice: ItalianVoiceId): void {
   activeAudioCourse = { ...activeAudioCourse, italianVoice: voice };
 }
@@ -259,11 +263,20 @@ export function playRewardChime(
   if (!ctx) return;
 
   try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
     const now = ctx.currentTime;
-    const playTone = (freq: number, startOffset: number, duration: number, gainLevel: number) => {
+    const playTone = (
+      freq: number,
+      startOffset: number,
+      duration: number,
+      gainLevel: number,
+      wave: OscillatorType = 'sine'
+    ) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'sine';
+      osc.type = wave;
       osc.frequency.setValueAtTime(freq, now + startOffset);
       gain.gain.setValueAtTime(0.0001, now + startOffset);
       gain.gain.exponentialRampToValueAtTime(gainLevel, now + startOffset + 0.02);
@@ -271,23 +284,30 @@ export function playRewardChime(
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(now + startOffset);
-      osc.stop(now + startOffset + duration + 0.02);
+      osc.stop(now + startOffset + duration + 0.04);
     };
 
     if (type === 'step') {
       const scale = [392, 440, 493.88, 523.25, 587.33, 659.25];
       const base = scale[Math.min(combo, scale.length - 1)];
-      playTone(base, 0, 0.16, 0.045);
-      playTone(base * 1.25, 0.06, 0.18, 0.03);
+      playTone(base, 0, 0.16, 0.06);
+      playTone(base * 1.25, 0.06, 0.18, 0.04);
     } else if (type === 'miss') {
-      playTone(246.94, 0, 0.18, 0.025);
+      playTone(246.94, 0, 0.18, 0.035);
     } else if (type === 'upgrade') {
-      playTone(523.25, 0, 0.15, 0.05);
-      playTone(659.25, 0.09, 0.22, 0.05);
+      playTone(523.25, 0, 0.16, 0.07);
+      playTone(659.25, 0.09, 0.24, 0.07);
     } else if (type === 'complete') {
-      playTone(392, 0, 0.18, 0.04);
-      playTone(493.88, 0.09, 0.2, 0.045);
-      playTone(587.33, 0.18, 0.28, 0.05);
+      // Celebratory victory fanfare (C5 - E5 - G5 - C6 arpeggio + warm final chord)
+      playTone(523.25, 0.0, 0.18, 0.11, 'triangle');
+      playTone(659.25, 0.1, 0.18, 0.11, 'triangle');
+      playTone(783.99, 0.2, 0.2, 0.12, 'triangle');
+      // Rich final victory chord with sparkle overtone
+      playTone(523.25, 0.34, 0.65, 0.075, 'sine');
+      playTone(659.25, 0.34, 0.65, 0.065, 'sine');
+      playTone(783.99, 0.34, 0.68, 0.07, 'sine');
+      playTone(1046.5, 0.34, 0.78, 0.12, 'triangle');
+      playTone(1567.98, 0.42, 0.45, 0.035, 'sine');
     }
   } catch {
     // Ignore audio context restrictions silently

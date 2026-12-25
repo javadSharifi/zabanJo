@@ -1,20 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Bookmark, Sparkles, Volume2, X } from 'lucide-react';
+import { Bookmark, Sparkles, Trash2, Volume2, X } from 'lucide-react';
 import { db } from '../data/db';
 import { getHydratedWord, saveProgressAndEvent, saveUserWordNote, updateSettings, upsertSavedPhrase } from '../data/repository';
 import { getLearningDay } from '../domain/dayBoundary';
 import { createInitialProgress, deferWordManual, markMasteredSkip } from '../domain/fsrs';
-import { canAddActivePhrase, createSavedPhrase, MAX_ACTIVE_PHRASES } from '../domain/phraseQueue';
+import { canAddLeitnerCard, MAX_LEITNER_CARDS } from '../domain/leitner';
+import { createSavedPhrase } from '../domain/phraseQueue';
 import { playPronunciation, preloadWordAudio } from '../services/audio';
 import { AccentLocale, HydratedWord, QuietMode, SavedPhrase, UserSettings, WordRecord } from '../types';
 import { toFaDigits } from '../utils/persian';
 import { AudioWaveBars } from './JoyVisuals';
+import { YarnVideoButton } from './YarnVideoButton';
 
 export interface LookupTermRequest {
   term: string;
   display?: string;
   translationFa?: string;
   sourceStoryId?: string | null;
+  contextSentence?: string;
 }
 
 interface WordDetailSheetProps {
@@ -23,6 +26,7 @@ interface WordDetailSheetProps {
   settings: UserSettings;
   quietMode: QuietMode;
   savedPhrases: SavedPhrase[];
+  leitnerBox1Count?: number;
   onClose: () => void;
   onUpdated: () => void;
   onAccentChange?: (accent: AccentLocale) => void;
@@ -35,6 +39,7 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
   settings,
   quietMode,
   savedPhrases,
+  leitnerBox1Count,
   onClose,
   onUpdated,
   onAccentChange,
@@ -48,6 +53,7 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
   const [activeAccent, setActiveAccent] = useState<AccentLocale>(settings.accent);
   const [personalSentence, setPersonalSentence] = useState('');
   const [keywordFa, setKeywordFa] = useState('');
+  const [manualMeaningFa, setManualMeaningFa] = useState('');
   const [showDeferRow, setShowDeferRow] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
@@ -76,9 +82,10 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
         let resolvedId = wordId;
 
         if (resolvedId === null && lookupTerm?.term) {
-          const normalized = lookupTerm.term.trim().toLowerCase();
-          const allWords = await db.words.toArray();
-          const exactMatch = allWords.find(
+          const normalized = lookupTerm.term.trim().replace(/’/g, "'").toLowerCase();
+          const activeCourseId = settings.current_course_id || 'en-fa';
+          const courseWords = await db.words.where('course_id').equals(activeCourseId).toArray();
+          const exactMatch = courseWords.find(
             (w) =>
               w.word.toLowerCase() === normalized ||
               w.forms?.some((f) => f.toLowerCase() === normalized)
@@ -108,8 +115,9 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
         if (!active) return;
         setHydrated(null);
         setFallbackTerm(lookupTerm ?? null);
-        setPersonalSentence('');
+        setPersonalSentence(lookupTerm?.contextSentence ?? '');
         setKeywordFa('');
+        setManualMeaningFa(lookupTerm?.translationFa ?? '');
       } finally {
         if (active) setLoading(false);
       }
@@ -119,7 +127,7 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
     return () => {
       active = false;
     };
-  }, [isOpen, wordId, lookupTerm, settings.accent]);
+  }, [isOpen, wordId, lookupTerm, settings.accent, settings.current_course_id]);
 
   if (!isOpen) return null;
 
@@ -146,6 +154,7 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
   })();
 
   const activePhrasesCount = savedPhrases.filter((p) => p.status === 'active').length;
+  const effectiveBox1Count = leitnerBox1Count ?? activePhrasesCount;
 
   const handlePlay = async (text: string, loc: AccentLocale = activeAccent) => {
     if (quietMode === 'silent') {
@@ -191,15 +200,16 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
       setInlineNotice('این عبارت از قبل در صف تو هست.');
       return;
     }
-    const check = canAddActivePhrase(savedPhrases);
+    const check = canAddLeitnerCard(effectiveBox1Count);
     if (!check.allowed) {
-      const msg = `صف عبارت پر است (حداکثر ${toFaDigits(MAX_ACTIVE_PHRASES)} مورد)؛ ابتدا یکی را آرشیو کن.`;
+      const msg = `ظرفیت جعبهٔ ۱ (هر روز) پر است (حداکثر ${toFaDigits(MAX_LEITNER_CARDS)} کارت)؛ چند کارت را مرور کن تا به جعبه‌های بعدی بروند.`;
       onTriggerToast?.(msg);
       setInlineNotice(msg);
       return;
     }
     const translationFa =
-      hydrated?.word.translation_fa ?? fallbackTerm?.translationFa ?? 'واژهٔ کاربردی داخل جمله';
+      hydrated?.word.translation_fa ??
+      (manualMeaningFa.trim() || fallbackTerm?.translationFa || 'واژهٔ کاربردی داخل جمله');
     const created = createSavedPhrase(
       phraseEn,
       translationFa,
@@ -210,7 +220,7 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
     );
     await upsertSavedPhrase(created);
     onUpdated();
-    const okMsg = `«${phraseEn}» به صف عبارت‌ها اضافه شد (${toFaDigits(activePhrasesCount + 1)}/${toFaDigits(MAX_ACTIVE_PHRASES)})`;
+    const okMsg = `«${phraseEn}» به جعبهٔ ۱ لایتنر اضافه شد (${toFaDigits(effectiveBox1Count + 1)}/${toFaDigits(MAX_LEITNER_CARDS)})`;
     onTriggerToast?.(okMsg);
     setInlineNotice(okMsg);
   };
@@ -221,7 +231,9 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
       return;
     }
     const now = new Date();
-    const base = hydrated.progress ?? createInitialProgress(hydrated.word.id);
+    const base =
+      hydrated.progress ??
+      createInitialProgress(hydrated.word.id, hydrated.word.course_id || settings.current_course_id);
     const { updated, previousSnapshot } = deferWordManual(
       base,
       days,
@@ -258,7 +270,9 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
       return;
     }
     const now = new Date();
-    const prev = hydrated.progress ?? createInitialProgress(hydrated.word.id);
+    const prev =
+      hydrated.progress ??
+      createInitialProgress(hydrated.word.id, hydrated.word.course_id || settings.current_course_id);
     const updated = markMasteredSkip(prev, now, settings.rest_days, settings.day_boundary_hour);
     await saveProgressAndEvent(updated, {
       id: `ev_msk_${hydrated.word.id}_${Date.now()}`,
@@ -276,6 +290,38 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
     onUpdated();
     onTriggerToast?.(`«${hydrated.word.word}» رد شد (چک ۳۰ روزه بدون کسر سهمیه).`, () => {
       void saveProgressAndEvent(prev).then(onUpdated);
+    });
+    onClose();
+  };
+
+  const handleRemoveFromLeitner = async () => {
+    if (!hydrated) {
+      onClose();
+      return;
+    }
+    const now = new Date();
+    const prev =
+      hydrated.progress ??
+      createInitialProgress(hydrated.word.id, hydrated.word.course_id || settings.current_course_id);
+    const updated = {
+      ...prev,
+      status: 'parked' as const,
+      due_at: null,
+      updated_at: now.toISOString(),
+    };
+    await saveProgressAndEvent(updated);
+    const linked = savedPhrases.filter(
+      (p) => p.status === 'active' && p.word_ids?.includes(hydrated.word.id)
+    );
+    for (const p of linked) {
+      await upsertSavedPhrase({ ...p, status: 'archived' });
+    }
+    onUpdated();
+    onTriggerToast?.(`«${hydrated.word.word}» به‌عنوان سخت کنار گذاشته شد و از لایتنر حذف شد.`, () => {
+      void Promise.all([
+        saveProgressAndEvent(prev),
+        ...linked.map((p) => upsertSavedPhrase(p)),
+      ]).then(onUpdated);
     });
     onClose();
   };
@@ -397,14 +443,34 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
             )}
 
             {/* Meaning Box */}
-            <div className="rounded-2xl p-4 space-y-1.5 border bg-violet-50/80 border-violet-200/70 dark:bg-violet-500/14 dark:border-violet-400/25">
+            <div className="rounded-2xl p-4 space-y-2 border bg-violet-50/80 border-violet-200/70 dark:bg-violet-500/14 dark:border-violet-400/25">
               <p className="text-base font-black text-violet-900 dark:text-fuchsia-200">
-                {hydrated?.word.translation_fa ?? fallbackTerm?.translationFa ?? 'واژهٔ کاربردی داخل جمله'}
+                {hydrated?.word.translation_fa ??
+                  (manualMeaningFa.trim() || fallbackTerm?.translationFa || 'در دیکشنری آفلاین پیدا نشد')}
               </p>
               <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
                 {hydrated?.word.explanation_fa ||
-                  'می‌توانی تلفظ این واژه را بشنوی و اگر برایت جدید است به صف عبارت‌هایت اضافه کنی تا در جلسه‌های بعدی تمرین شود.'}
+                  'اگر معنی این واژه را می‌دانی می‌توانی همین‌جا بنویسی و همراه با تلفظ به جعبهٔ ۱ لایتنر اضافه کنی.'}
               </p>
+              {!hydrated && (
+                <input
+                  dir="rtl"
+                  value={manualMeaningFa}
+                  onChange={(e) => setManualMeaningFa(e.target.value)}
+                  placeholder="معنی فارسی (اختیاری)..."
+                  className="w-full rounded-xl px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-violet-500 bg-white text-zinc-900 placeholder-zinc-400 border border-violet-200/80 dark:bg-black/30 dark:text-white dark:placeholder-zinc-400 dark:border-violet-400/30"
+                />
+              )}
+              {fallbackTerm?.contextSentence && (
+                <div className="rounded-xl px-3 py-2 border bg-white/75 border-violet-200/60 dark:bg-black/25 dark:border-white/10">
+                  <p className="text-[10px] font-bold text-zinc-500 dark:text-zinc-400 mb-0.5">
+                    جملهٔ زیرنویس:
+                  </p>
+                  <p dir="ltr" className="font-en text-xs font-semibold text-left text-zinc-800 dark:text-zinc-100 leading-relaxed">
+                    {fallbackTerm.contextSentence}
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Mnemonic & Confusable */}
@@ -463,7 +529,7 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
               >
                 <Bookmark className="w-4 h-4" />
                 <span>
-                  ذخیره در صف عبارت‌ها ({toFaDigits(activePhrasesCount)}/{toFaDigits(MAX_ACTIVE_PHRASES)})
+                  افزودن به جعبهٔ ۱ لایتنر ({toFaDigits(effectiveBox1Count)}/{toFaDigits(MAX_LEITNER_CARDS)})
                 </span>
               </button>
 
@@ -483,6 +549,17 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
                   اینو کاملاً بلدم
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => void handleRemoveFromLeitner()}
+                className="w-full py-2.5 px-3 rounded-2xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition active:scale-95 bg-rose-500/10 text-rose-700 hover:bg-rose-500/15 dark:bg-rose-500/18 dark:text-rose-200 dark:border dark:border-rose-400/25"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>سخت · حذف از لایتنر</span>
+              </button>
+
+              <YarnVideoButton word={displayTitle} />
 
               {showDeferRow && (
                 <div className="joy-pop grid grid-cols-3 gap-2 pt-0.5">

@@ -142,29 +142,17 @@ html.dark .lesson-surface {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
-/* Signature Striped Progress Bar */
+/* Smooth Liquid Progress Bar */
 .joy-striped-primary {
-  background-image: repeating-linear-gradient(
-    -55deg,
-    #e879f9,
-    #e879f9 7px,
-    #c026d3 7px,
-    #c026d3 14px
-  );
-  background-size: 200% 200%;
-  animation: joyStripeMove 11s linear infinite;
+  background: linear-gradient(90deg, #6366f1 0%, #8b5cf6 50%, #38bdf8 100%);
+  background-size: 200% 100%;
+  animation: joyStripeMove 7s ease-in-out infinite alternate;
 }
 
 .joy-striped-warm {
-  background-image: repeating-linear-gradient(
-    -55deg,
-    #fbbf24,
-    #fbbf24 7px,
-    #f97316 7px,
-    #f97316 14px
-  );
-  background-size: 200% 200%;
-  animation: joyStripeMove 11s linear infinite;
+  background: linear-gradient(90deg, #f97316 0%, #fb7185 55%, #fbbf24 100%);
+  background-size: 200% 100%;
+  animation: joyStripeMove 7s ease-in-out infinite alternate;
 }
 
 @keyframes joyStripeMove {
@@ -283,6 +271,40 @@ html.dark .lesson-surface {
 .joy-eq-1 { animation: joyEqBounce 0.55s ease-in-out infinite; }
 .joy-eq-2 { animation: joyEqBounce 0.45s ease-in-out 0.12s infinite; }
 .joy-eq-3 { animation: joyEqBounce 0.6s ease-in-out 0.24s infinite; }
+
+/* Animated Streak Flame for Completed Days */
+@keyframes joyFlameFlicker {
+  0%, 100% {
+    transform: translateY(0) scale(1, 1) rotate(-2deg);
+  }
+  25% {
+    transform: translateY(-1.5px) scale(1.06, 1.12) rotate(2deg);
+  }
+  50% {
+    transform: translateY(-0.5px) scale(0.97, 1.04) rotate(-3deg);
+  }
+  75% {
+    transform: translateY(-2px) scale(1.08, 1.14) rotate(1.5deg);
+  }
+}
+
+@keyframes joyFlameGlow {
+  0%, 100% {
+    box-shadow: 0 5px 14px rgba(249, 115, 22, 0.42), 0 0 0 0 rgba(251, 146, 60, 0.35);
+  }
+  50% {
+    box-shadow: 0 7px 20px rgba(249, 115, 22, 0.65), 0 0 0 5px rgba(251, 146, 60, 0);
+  }
+}
+
+.joy-flame {
+  transform-origin: center bottom;
+  animation: joyFlameFlicker 1.35s ease-in-out infinite;
+}
+
+.joy-flame-badge {
+  animation: joyFlameGlow 2.1s ease-in-out infinite;
+}
 
 /* Celebration Pulse Glow */
 @keyframes joySuccessPulse {

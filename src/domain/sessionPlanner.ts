@@ -141,11 +141,11 @@ export function buildSessionPlan(params: {
     });
   };
 
-  // 1. 3-second guaranteed easy win warmup (rotate across familiar words so it isn't always word #1)
+  // 1. 3-second guaranteed easy win warmup (rotate across familiar review words; never bring mastered_skip)
   const knownFamiliarPool = eligibleWords
     .filter((w) => {
       const p = progressMap.get(w.id);
-      return p && (p.status === 'review' || p.status === 'mastered_skip') && p.stability >= 3;
+      return p && p.status === 'review' && p.stability >= 3;
     })
     .sort((a, b) => {
       const pa = progressMap.get(a.id);
@@ -160,7 +160,7 @@ export function buildSessionPlan(params: {
   const fallbackWarmupPool = eligibleWords
     .filter((w) => {
       const p = progressMap.get(w.id);
-      return !p || p.status !== 'parked';
+      return !p || (p.status !== 'parked' && p.status !== 'mastered_skip');
     })
     .slice(0, 20);
 
@@ -208,7 +208,7 @@ export function buildSessionPlan(params: {
   });
   if (parkedWord && energy !== 'tired') {
     usedWordIds.add(parkedWord.id);
-    pushItem('stubborn_treatment', parkedWord.id, null, 'production', 'درمان کلمهٔ لجوج با ساخت جملهٔ شخصی');
+    pushItem('stubborn_treatment', parkedWord.id, null, 'production', 'تمرین کلمهٔ سخت با ساخت جملهٔ شخصی');
   }
 
   // 4. 30-day mastered_skip check (max 1 per session)
@@ -246,46 +246,26 @@ export function buildSessionPlan(params: {
     });
   }
 
-  // 6. Grammar micro-point for current season (rotate across points in the season)
+  // 6. Spelling practice for words learned/reviewed in this session (meaning -> type word)
   if (energy !== 'tired') {
-    const seasonGrammars = grammarPoints.filter((g) => g.season_id === seasonId);
-    const grammarPool = seasonGrammars.length > 0 ? seasonGrammars : grammarPoints;
-    const selectedGrammar =
-      grammarPool.length > 0 ? grammarPool[seed % grammarPool.length] : undefined;
-    if (selectedGrammar) {
-      pushItem('grammar_drill', null, selectedGrammar.id, 'production', selectedGrammar.title_fa);
-    }
+    const spellingPool = addedNewWords.length > 0 ? addedNewWords : dueWords;
+    const maxSpelling = energy === 'energetic' ? 3 : 2;
+    spellingPool.slice(0, maxSpelling).forEach((w) => {
+      pushItem('spelling', w.id, null, 'production', 'تمرین املای کلمه');
+    });
   }
 
-  // 7. Listening comprehension or quiet sentence/IPA check (avoid repeating warmup word when alternatives exist)
-  const otherFamiliar = knownFamiliarPool.filter((w) => w.id !== warmupWord?.id);
-  const listeningCandidate =
-    dueWords[0] ??
-    (otherFamiliar.length > 0 ? otherFamiliar[(seed + 1) % otherFamiliar.length] : undefined) ??
-    addedNewWords[0] ??
-    warmupWord;
-  if (listeningCandidate && energy !== 'tired') {
-    const listeningKind: SessionExerciseKind =
-      quietMode === 'silent'
-        ? 'quiet_syllable_ipa'
-        : quietMode === 'quiet'
-        ? 'sentence_order'
-        : 'listening_discriminate';
-    pushItem(
-      listeningKind,
-      listeningCandidate.id,
-      null,
-      quietMode === 'normal' ? 'listening' : 'production',
-      quietMode === 'normal'
-        ? 'گوش دادن و تشخیص معنی'
-        : quietMode === 'quiet'
-        ? 'چیدمان و ساختار جمله'
-        : 'تشخیص آوانگاری (کاملاً ساکت)'
-    );
+  // 7. Live microphone speaking practice (skipped in silent mode or tired energy)
+  if (energy !== 'tired' && quietMode !== 'silent') {
+    const speakingPool = addedNewWords.length > 0 ? addedNewWords : dueWords;
+    const maxSpeaking = energy === 'energetic' ? 2 : 1;
+    speakingPool.slice(0, maxSpeaking).forEach((w) => {
+      pushItem('speaking', w.id, null, 'production', 'تلفظ و خواندن با میکروفون');
+    });
   }
 
-  // 8. Mission wrap-up
-  pushItem('mission_wrap', null, null, 'production', 'جمع‌بندی و تولید کوتاه پایانی');
+  // Repetitive static grammar_drill, trailing sentence_order/listening_discriminate,
+  // and static mission_wrap questions removed so sessions focus on real words and due reviews.
 
   return {
     id: sessionId,

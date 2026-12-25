@@ -49,7 +49,7 @@ export function evaluateLoadGovernor(input: LoadBudgetInput): LoadBudgetPlan {
     easyReviewsOnly = true;
   } else if (energy === 'energetic') {
     timeBudgetSec = 25 * 60;
-    maxNewWords = 8;
+    maxNewWords = Math.min(14, Math.max(baseNewCapNormal + 4, Math.round(baseNewCapNormal * 1.8)));
     maxReviews = 35;
   }
 
@@ -81,15 +81,26 @@ export function evaluateLoadGovernor(input: LoadBudgetInput): LoadBudgetPlan {
   }
 
   if (isReturnSession) {
+    // Keep UI card durations (5/8/13 min) in sync with actual session budget on return days
+    timeBudgetSec = Math.max(5, Math.round(timeBudgetSec / 60 / 2)) * 60;
     maxNewWords = 0;
-    maxReviews = Math.min(maxReviews, absenceDays >= 4 ? 12 : Math.max(6, Math.floor(maxReviews * 0.5)));
+    const returnReviewCap =
+      absenceDays >= 4
+        ? energy === 'tired'
+          ? 8
+          : energy === 'energetic'
+          ? 18
+          : 12
+        : Math.max(6, Math.floor(maxReviews * 0.5));
+    maxReviews = Math.min(maxReviews, returnReviewCap);
   } else if (dueCount > 40) {
     // Normal accumulation cap: if > 40 due and NOT just after soft reschedule
     if (sessionsSinceSoftReschedule === 0) {
       maxNewWords = 0;
     } else if (sessionsSinceSoftReschedule >= 1 && energy !== 'tired' && !isConsolidationWeek) {
-      // After soft reschedule, from session 2 onward at least 2 new words return so app stays fresh
-      maxNewWords = Math.max(2, Math.min(maxNewWords, 3));
+      // After soft reschedule, from session 2 onward bring back new words scaled by energy
+      const backlogCap = energy === 'energetic' ? 5 : 3;
+      maxNewWords = Math.max(2, Math.min(maxNewWords, backlogCap));
     }
   }
 

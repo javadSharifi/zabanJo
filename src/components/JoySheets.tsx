@@ -354,7 +354,8 @@ export const QuickLevelCheckSheet: React.FC<QuickLevelCheckSheetProps> = ({
     try {
       const now = new Date();
       for (const wordId of checkedIds) {
-        const existing = progressMap.get(wordId) ?? createInitialProgress(wordId);
+        const wordCourseId = words.find((w) => w.id === wordId)?.course_id;
+        const existing = progressMap.get(wordId) ?? createInitialProgress(wordId, wordCourseId);
         const updated = markMasteredSkip(existing, now, restDays, boundaryHour);
         await saveProgressAndEvent(updated);
       }

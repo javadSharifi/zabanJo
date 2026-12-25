@@ -288,10 +288,29 @@ export interface StoryRecord {
   paragraphs: StoryParagraph[];
 }
 
+export interface MovieItemRecord {
+  id: string;
+  course_id: string;
+  title: string;
+  source_type: 'file' | 'url';
+  url: string | null;
+  file_name: string | null;
+  last_position_sec: number;
+  primary_sub_name: string | null;
+  primary_sub_raw: string | null;
+  persian_sub_name: string | null;
+  persian_sub_raw: string | null;
+  primary_offset_sec: number;
+  persian_offset_sec: number;
+  updated_at: string;
+}
+
 export type SessionExerciseKind =
   | 'warmup_win'
   | 'recognition'
   | 'cloze'
+  | 'spelling'
+  | 'speaking'
   | 'sentence_order'
   | 'listening_discriminate'
   | 'shadowing'

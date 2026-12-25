@@ -22,6 +22,7 @@ import {
 } from '../src/domain/phraseQueue';
 import {
   buildLeitnerCards,
+  canAddLeitnerCard,
   getPhraseLeitnerBox,
   getProgressLeitnerBox,
   reviewPhraseLeitner,
@@ -67,6 +68,7 @@ import {
   resolveCourseLangTag,
 } from '../src/domain/courses';
 import { WordRecord } from '../src/types';
+import { evaluateSpokenAttempt } from '../src/domain/speechMatch';
 
 test('day boundary at 4 AM treats 00:30 AM as previous learning day', () => {
   const lateNight = new Date(2026, 11, 16, 0, 30, 0); // Dec 16 00:30 local
@@ -782,6 +784,22 @@ test('leitner 5-box progression advances on success, resets to box 1 on miss, an
   assert.equal(cards[0].isDue, true);
   assert.equal(cards[1].term, 'hello');
   assert.equal(cards[2].isDue, false);
+
+  // Per-box limits: mastered cards in Box 4/5 must NOT fill Box 1 or block new words
+  const box4And5Progress = Array.from({ length: 40 }, (_, i) => ({
+    ...createInitialProgress(i + 1),
+    status: i < 20 ? ('review' as const) : ('mastered_skip' as const),
+    stability: i < 20 ? 15 : 30,
+    due_at: '2026-12-30T10:00:00.000Z',
+    next_mastered_check_at: '2027-01-20T10:00:00.000Z',
+  }));
+  const perBoxSummary = summarizeLeitnerBoxes([], box4And5Progress, now);
+  assert.equal(perBoxSummary.totalCards, 40);
+  assert.equal(perBoxSummary.boxes[0].total, 0);
+  assert.equal(perBoxSummary.boxes[3].total, 20);
+  assert.equal(perBoxSummary.boxes[4].total, 20);
+  assert.equal(canAddLeitnerCard(perBoxSummary.boxes[0].total).allowed, true);
+  assert.equal(canAddLeitnerCard(30).allowed, false);
 });
 
 test('buildSessionPlan rotates warmup, grammar drill, and avoids repeating warmup in listening', () => {
@@ -895,11 +913,296 @@ test('buildSessionPlan rotates warmup, grammar drill, and avoids repeating warmu
   const w1 = s1.items.find((i) => i.kind === 'warmup_win')!;
   assert.notEqual(w0.word_id, w1.word_id);
 
-  const l0 = s0.items.find((i) => i.kind === 'listening_discriminate')!;
-  assert.notEqual(l0.word_id, w0.word_id);
+  // Static grammar drill, trailing sentence_order/listening_discriminate, and mission_wrap must not be appended
+  assert.equal(s0.items.some((i) => i.kind === 'grammar_drill'), false);
+  assert.equal(s0.items.some((i) => i.kind === 'listening_discriminate'), false);
+  assert.equal(s0.items.some((i) => i.kind === 'sentence_order'), false);
+  assert.equal(s0.items.some((i) => i.kind === 'mission_wrap'), false);
+});
 
-  const g0 = s0.items.find((i) => i.kind === 'grammar_drill')!;
-  const g1 = s1.items.find((i) => i.kind === 'grammar_drill')!;
-  assert.notEqual(g0.grammar_id, g1.grammar_id);
+test('buildSessionPlan excludes mastered_skip words from warmup/listening and omits static mission_wrap', () => {
+  const now = new Date('2026-12-26T10:00:00.000Z');
+  const words: WordRecord[] = [1, 2, 3, 4].map((id) => ({
+    id,
+    course_id: 'en-fa',
+    word: ['apple', 'banana', 'cherry', 'date'][id - 1],
+    rank_range: '1-100',
+    rank_order: id,
+    part_of_speech: ['noun'],
+    translation_fa: ['سیب', 'موز', 'گیلاس', 'خرما'][id - 1],
+    explanation_fa: '',
+    is_vulgar: false,
+    content_rating: 'general',
+    cefr: 'A1',
+    cefr_source: 'compact_v4',
+    cefr_confidence: 'exact_word',
+    frequency_band: '1-100',
+    collocations: [],
+    forms: [],
+    tags: [],
+    mnemonic_fa: null,
+    confusables: null,
+    is_active: true,
+  }));
+
+  const progressMap = new Map();
+  // Mark words 1 and 2 as mastered_skip (should NOT appear before 30-day check)
+  progressMap.set(1, markMasteredSkip(createInitialProgress(1, 'en-fa'), now, [], 4));
+  progressMap.set(2, markMasteredSkip(createInitialProgress(2, 'en-fa'), now, [], 4));
+
+  const plan = evaluateLoadGovernor({
+    energy: 'normal',
+    dueCount: 0,
+    absenceDays: 0,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+
+  const session = buildSessionPlan({
+    sessionId: 'sess_no_mastered',
+    courseId: 'en-fa',
+    seasonId: 1,
+    learningDay: '2026-12-26',
+    energy: 'normal',
+    quietMode: 'normal',
+    plan,
+    words,
+    progressMap,
+    grammarPoints: [],
+    now,
+    showVulgar: false,
+    rotationSeed: 0,
+  });
+
+  // Mastered words 1 and 2 must never show up in session items
+  assert.equal(session.items.some((it) => it.word_id === 1 || it.word_id === 2), false);
+  // Static repetitive mission_wrap question must be removed
+  assert.equal(session.items.some((it) => it.kind === 'mission_wrap'), false);
+  // Spelling exercises are added only from non-mastered session words
+  const spellingItems = session.items.filter((it) => it.kind === 'spelling');
+  assert.ok(spellingItems.length >= 1);
+  assert.equal(spellingItems.some((it) => it.word_id === 1 || it.word_id === 2), false);
+  // Speaking exercise is added in normal mode (and never from mastered_skip)
+  const speakingItems = session.items.filter((it) => it.kind === 'speaking');
+  assert.ok(speakingItems.length >= 1);
+  assert.equal(speakingItems.some((it) => it.word_id === 1 || it.word_id === 2), false);
+  // Non-mastered words still appear
+  assert.equal(session.items.some((it) => it.word_id === 3 || it.word_id === 4), true);
+
+  // Course isolation check: mastered_skip created for it-fa stays in it-fa
+  const itProgress = markMasteredSkip(createInitialProgress(600001, 'it-fa'), now, [], 4);
+  assert.equal(itProgress.course_id, 'it-fa');
+  assert.equal(filterRecordsByCourse([itProgress], 'it-fa').length, 1);
+  assert.equal(filterRecordsByCourse([itProgress], 'en-fa').length, 0);
+});
+
+test('evaluateSpokenAttempt matches exact word, punctuation-stripped sentence, and rejects wrong words', () => {
+  assert.equal(
+    evaluateSpokenAttempt('I drink coffee every morning!', 'coffee', 'I drink coffee every morning.').matched,
+    true
+  );
+  assert.equal(
+    evaluateSpokenAttempt('cherry', 'cherry', 'I like cherry pie.').wordFound,
+    true
+  );
+  assert.equal(
+    evaluateSpokenAttempt('cherries', 'cherry', 'I like cherry pie.', ['cherries']).wordFound,
+    true
+  );
+  assert.equal(
+    evaluateSpokenAttempt('banana table car', 'apple', 'She eats an apple every day.').matched,
+    false
+  );
+});
+
+test('energetic mode produces distinctly larger plans than normal across regular, return, and backlog cases', () => {
+  // 1. Regular day with default cap (5) and high cap (7)
+  for (const cap of [3, 5, 7]) {
+    const normal = evaluateLoadGovernor({
+      energy: 'normal',
+      dueCount: 5,
+      absenceDays: 0,
+      recentSessionAccuracies: [0.85],
+      isConsolidationWeek: false,
+      baseNewCapNormal: cap,
+      sessionsSinceSoftReschedule: 0,
+    });
+    const energetic = evaluateLoadGovernor({
+      energy: 'energetic',
+      dueCount: 5,
+      absenceDays: 0,
+      recentSessionAccuracies: [0.85],
+      isConsolidationWeek: false,
+      baseNewCapNormal: cap,
+      sessionsSinceSoftReschedule: 0,
+    });
+    assert.ok(energetic.timeBudgetSec > normal.timeBudgetSec);
+    assert.ok(energetic.maxNewWords >= normal.maxNewWords + 4);
+    assert.ok(energetic.maxReviews > normal.maxReviews);
+  }
+
+  // 2. Return session after 4+ days absence scales both reviews and time budget
+  const returnTired = evaluateLoadGovernor({
+    energy: 'tired',
+    dueCount: 30,
+    absenceDays: 5,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+  const returnNormal = evaluateLoadGovernor({
+    energy: 'normal',
+    dueCount: 30,
+    absenceDays: 5,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+  const returnEnergetic = evaluateLoadGovernor({
+    energy: 'energetic',
+    dueCount: 30,
+    absenceDays: 5,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+  assert.equal(returnNormal.timeBudgetSec, 8 * 60);
+  assert.equal(returnEnergetic.timeBudgetSec, 13 * 60);
+  assert.ok(returnTired.maxReviews < returnNormal.maxReviews);
+  assert.ok(returnNormal.maxReviews < returnEnergetic.maxReviews);
+
+  // 3. Post-soft-reschedule backlog (>40 due) still differentiates normal vs energetic
+  const backlogNormal = evaluateLoadGovernor({
+    energy: 'normal',
+    dueCount: 55,
+    absenceDays: 0,
+    recentSessionAccuracies: [0.85],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 1,
+  });
+  const backlogEnergetic = evaluateLoadGovernor({
+    energy: 'energetic',
+    dueCount: 55,
+    absenceDays: 0,
+    recentSessionAccuracies: [0.85],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 1,
+  });
+  assert.ok(backlogEnergetic.maxNewWords > backlogNormal.maxNewWords);
+
+  // 4. buildSessionPlan creates more new, grammar, and listening items for energetic
+  const now = new Date('2026-12-26T10:00:00.000Z');
+  const words: WordRecord[] = Array.from({ length: 20 }, (_, i) => ({
+    id: i + 1,
+    course_id: 'en-fa',
+    word: `word${i + 1}`,
+    rank_range: '1-100',
+    rank_order: i + 1,
+    part_of_speech: ['noun'],
+    translation_fa: `معنی ${i + 1}`,
+    explanation_fa: '',
+    is_vulgar: false,
+    content_rating: 'general',
+    cefr: 'A1',
+    cefr_source: 'compact_v4',
+    cefr_confidence: 'exact_word',
+    frequency_band: '1-100',
+    collocations: [],
+    forms: [],
+    tags: [],
+    mnemonic_fa: null,
+    confusables: null,
+    is_active: true,
+  }));
+  const grammarPoints = [
+    {
+      id: 'g1',
+      course_id: 'en-fa',
+      season_id: 1,
+      cefr: 'A1',
+      title_fa: 'گرامر ۱',
+      explanation_fa: 'توضیح ۱',
+      examples: [{ en: 'Example 1', fa: 'مثال ۱' }],
+      drill_prompt_fa: 'جا را پر کن',
+      drill_sentence_before: 'I ',
+      drill_sentence_after: ' here.',
+      drill_answer: 'am',
+      drill_options: ['am', 'is'],
+    },
+    {
+      id: 'g2',
+      course_id: 'en-fa',
+      season_id: 1,
+      cefr: 'A1',
+      title_fa: 'گرامر ۲',
+      explanation_fa: 'توضیح ۲',
+      examples: [{ en: 'Example 2', fa: 'مثال ۲' }],
+      drill_prompt_fa: 'جا را پر کن',
+      drill_sentence_before: 'She ',
+      drill_sentence_after: ' here.',
+      drill_answer: 'is',
+      drill_options: ['am', 'is'],
+    },
+  ];
+  const normalPlan = evaluateLoadGovernor({
+    energy: 'normal',
+    dueCount: 0,
+    absenceDays: 0,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+  const energeticPlan = evaluateLoadGovernor({
+    energy: 'energetic',
+    dueCount: 0,
+    absenceDays: 0,
+    recentSessionAccuracies: [],
+    isConsolidationWeek: false,
+    baseNewCapNormal: 5,
+    sessionsSinceSoftReschedule: 0,
+  });
+  const normalSession = buildSessionPlan({
+    sessionId: 'sess_norm',
+    courseId: 'en-fa',
+    seasonId: 1,
+    learningDay: '2026-12-26',
+    energy: 'normal',
+    quietMode: 'normal',
+    plan: normalPlan,
+    words,
+    progressMap: new Map(),
+    grammarPoints,
+    now,
+    showVulgar: false,
+    rotationSeed: 1,
+  });
+  const energeticSession = buildSessionPlan({
+    sessionId: 'sess_ener',
+    courseId: 'en-fa',
+    seasonId: 1,
+    learningDay: '2026-12-26',
+    energy: 'energetic',
+    quietMode: 'normal',
+    plan: energeticPlan,
+    words,
+    progressMap: new Map(),
+    grammarPoints,
+    now,
+    showVulgar: false,
+    rotationSeed: 1,
+  });
+  assert.ok(energeticSession.items.length > normalSession.items.length);
+  assert.equal(normalSession.items.filter((i) => i.kind === 'grammar_drill').length, 0);
+  assert.equal(energeticSession.items.filter((i) => i.kind === 'grammar_drill').length, 0);
+  assert.equal(normalSession.items.filter((i) => i.kind === 'listening_discriminate').length, 0);
+  assert.equal(energeticSession.items.filter((i) => i.kind === 'listening_discriminate').length, 0);
 });
 

@@ -36,27 +36,28 @@ export const LiquidGlassNav: React.FC<LiquidGlassNavProps> = ({
     >
       <nav
         aria-label="ناوبری اصلی"
-        className="joy-glass pointer-events-auto flex items-center justify-between gap-1 px-2 py-2 rounded-full w-full max-w-[392px] transition-all duration-300"
+        className="joy-glass pointer-events-auto flex items-center justify-between gap-1 px-2 py-2 rounded-full w-full max-w-[404px] transition-all duration-300"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
 
           if (item.isAction) {
+            const actionLabel = hasResumableSession ? 'ادامه درس' : 'شروع درس';
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className={`relative overflow-hidden joy-shimmer-btn flex items-center justify-center gap-1.5 h-11 px-3.5 rounded-full font-bold text-xs text-white transition-all duration-200 active:scale-90 whitespace-nowrap shrink-0 ${
+                className={`flex items-center justify-center gap-1.5 h-11 px-4 rounded-full font-bold text-xs text-white transition-all duration-200 active:scale-95 whitespace-nowrap shrink-0 ${
                   returnMode
-                    ? 'bg-gradient-to-l from-amber-500 to-rose-500 shadow-[0_6px_18px_rgba(244,63,94,0.42)]'
-                    : 'bg-gradient-to-l from-violet-600 to-fuchsia-500 shadow-[0_6px_18px_rgba(168,85,247,0.42)]'
+                    ? 'bg-gradient-to-l from-amber-500 to-rose-500 shadow-[0_6px_16px_rgba(244,63,94,0.3)]'
+                    : 'bg-gradient-to-l from-violet-600 to-indigo-600 shadow-[0_6px_16px_rgba(99,102,241,0.32)] hover:brightness-105'
                 }`}
-                aria-label={hasResumableSession ? 'ادامه جلسه ذخیره شده' : 'شروع جلسه'}
+                aria-label={hasResumableSession ? 'ادامه درس ذخیره‌شده' : 'شروع درس امروز'}
               >
-                <Icon className="w-4 h-4 fill-current shrink-0" />
-                <span>{hasResumableSession ? 'ادامه' : item.label}</span>
+                <Icon className="w-3.5 h-3.5 fill-current shrink-0" />
+                <span>{actionLabel}</span>
               </button>
             );
           }

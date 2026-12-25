@@ -65,7 +65,9 @@ export function buildLexiconSearchIndex(words: WordRecord[]): LexiconSearchIndex
  * O(1) word lookup for story word taps and tooltips.
  */
 export function lookupWordIdByTerm(index: LexiconSearchIndex, term: string): number | null {
-  const norm = normalizeSearchText(term.replace(/[^a-zA-Z0-9'-]/g, ''));
+  const norm = normalizeSearchText(
+    term.replace(/’/g, "'").replace(/[^\p{L}\p{M}0-9'-]/gu, '')
+  );
   if (!norm) return null;
   const direct = index.termToId.get(norm);
   if (direct !== undefined) return direct;

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
+  Check,
   ChevronDown,
   ChevronUp,
   Cloud,
@@ -21,6 +22,12 @@ import {
 import { ItalianTtsSettingsCard } from '../../components/ItalianTtsSettingsCard';
 import { StripedLiquidBar, ToggleSwitch } from '../../components/JoyVisuals';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
+import {
+  NotificationPermissionStatus,
+  getNotificationStatus,
+  requestNotificationPermission,
+  showLocalNotification,
+} from '../../services/permissions';
 import { db } from '../../data/db';
 import {
   exportProgressBackup,
@@ -87,6 +94,74 @@ const WEEKDAY_REST_OPTIONS = [
   { jsDay: 5, label: 'جمعه' },
 ];
 
+const CEFR_LEVELS: { id: 'A1' | 'A2' | 'B1' | 'B2' | 'C1' | 'C2'; label: string }[] = [
+  { id: 'A1', label: 'مبتدی' },
+  { id: 'A2', label: 'پایه' },
+  { id: 'B1', label: 'متوسط' },
+  { id: 'B2', label: 'فرامتوسط' },
+  { id: 'C1', label: 'پیشرفته' },
+  { id: 'C2', label: 'مسلط' },
+];
+
+type CefrFilter = 'all' | 'A1' | 'A2' | 'B1' | 'B2' | 'C1' | 'C2';
+
+function getCefrOrder(cefr: string): number {
+  const idx = CEFR_LEVELS.findIndex((l) => l.id === cefr.toUpperCase());
+  return idx >= 0 ? idx : CEFR_LEVELS.length;
+}
+
+function getWordStatusVisuals(status?: UserWordProgress['status']) {
+  if (status === 'mastered_skip') {
+    return {
+      cardClass:
+        'border border-emerald-400/50 bg-emerald-500/[0.08] dark:border-emerald-400/35 dark:bg-emerald-500/[0.14]',
+      wordClass: 'text-emerald-800 dark:text-emerald-200',
+      badgeLabel: 'بلدم',
+      badgeClass:
+        'bg-emerald-500/18 text-emerald-800 dark:bg-emerald-500/28 dark:text-emerald-100',
+      showCheck: true,
+    };
+  }
+  if (status === 'review') {
+    return {
+      cardClass:
+        'border border-sky-400/45 bg-sky-500/[0.07] dark:border-sky-400/35 dark:bg-sky-500/[0.13]',
+      wordClass: 'text-sky-900 dark:text-sky-200',
+      badgeLabel: 'یادگرفته‌شده',
+      badgeClass: 'bg-sky-500/18 text-sky-800 dark:bg-sky-500/28 dark:text-sky-100',
+      showCheck: true,
+    };
+  }
+  if (status === 'learning') {
+    return {
+      cardClass:
+        'border border-violet-400/40 bg-violet-500/[0.06] dark:border-violet-400/35 dark:bg-violet-500/[0.12]',
+      wordClass: 'text-violet-900 dark:text-violet-200',
+      badgeLabel: 'در حال یادگیری',
+      badgeClass:
+        'bg-violet-500/15 text-violet-700 dark:bg-violet-500/25 dark:text-violet-200',
+      showCheck: false,
+    };
+  }
+  if (status === 'parked') {
+    return {
+      cardClass:
+        'border border-amber-400/45 bg-amber-500/[0.07] dark:border-amber-400/35 dark:bg-amber-500/[0.12]',
+      wordClass: 'text-amber-900 dark:text-amber-200',
+      badgeLabel: 'سخت',
+      badgeClass: 'bg-amber-500/18 text-amber-800 dark:bg-amber-500/25 dark:text-amber-100',
+      showCheck: false,
+    };
+  }
+  return {
+    cardClass: 'joy-card',
+    wordClass: '',
+    badgeLabel: null,
+    badgeClass: '',
+    showCheck: false,
+  };
+}
+
 export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
   words,
   lexiconIndex,
@@ -109,8 +184,12 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
   const [subTab, setSubTab] = useState<'words' | 'settings'>('words');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'learning' | 'mastered_skip' | 'parked'>('all');
+  const [cefrFilter, setCefrFilter] = useState<CefrFilter>('all');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [notifStatus, setNotifStatus] = useState<NotificationPermissionStatus>(() =>
+    getNotificationStatus()
+  );
 
   const [ipaMap, setIpaMap] = useState<Map<number, { us: string; uk: string }>>(new Map());
   const [offlinePercent, setOfflinePercent] = useState(0);
@@ -154,13 +233,36 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
     };
   }, [words.length]);
 
+  const cefrStats = useMemo(() => {
+    const counts = new Map<string, { total: number; learned: number }>();
+    for (const lvl of CEFR_LEVELS) {
+      counts.set(lvl.id, { total: 0, learned: 0 });
+    }
+    for (const w of words) {
+      if (!settings.show_vulgar && w.is_vulgar) continue;
+      const key = w.cefr.toUpperCase();
+      const entry = counts.get(key) ?? { total: 0, learned: 0 };
+      entry.total += 1;
+      const prog = progressMap.get(w.id);
+      if (prog && (prog.status === 'review' || prog.status === 'mastered_skip')) {
+        entry.learned += 1;
+      }
+      counts.set(key, entry);
+    }
+    return counts;
+  }, [words, progressMap, settings.show_vulgar]);
+
   const filteredWords = useMemo(() => {
-    return searchLexicon(lexiconIndex, search, {
+    const list = searchLexicon(lexiconIndex, search, {
       showVulgar: settings.show_vulgar,
       predicate:
-        filter === 'all'
+        filter === 'all' && cefrFilter === 'all'
           ? undefined
           : (w) => {
+              if (cefrFilter !== 'all' && w.cefr.toUpperCase() !== cefrFilter) {
+                return false;
+              }
+              if (filter === 'all') return true;
               const prog = progressMap.get(w.id);
               if (filter === 'learning') {
                 return Boolean(prog && (prog.status === 'learning' || prog.status === 'review'));
@@ -170,11 +272,38 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
               return true;
             },
     });
-  }, [lexiconIndex, progressMap, filter, search, settings.show_vulgar]);
+    if (!search.trim() && cefrFilter === 'all') {
+      return [...list].sort((a, b) => {
+        const oa = getCefrOrder(a.cefr);
+        const ob = getCefrOrder(b.cefr);
+        if (oa !== ob) return oa - ob;
+        return a.rank_order - b.rank_order;
+      });
+    }
+    return list;
+  }, [lexiconIndex, progressMap, filter, cefrFilter, search, settings.show_vulgar]);
+
+  const groupedVisibleWords = useMemo(() => {
+    const visible = filteredWords.slice(0, visibleLimit);
+    const groups: { cefr: string; label: string; items: WordRecord[] }[] = [];
+    const map = new Map<string, { cefr: string; label: string; items: WordRecord[] }>();
+    for (const w of visible) {
+      const key = w.cefr.toUpperCase();
+      let g = map.get(key);
+      if (!g) {
+        const meta = CEFR_LEVELS.find((l) => l.id === key);
+        g = { cefr: key, label: meta?.label ?? 'سایر', items: [] };
+        map.set(key, g);
+        groups.push(g);
+      }
+      g.items.push(w);
+    }
+    return groups;
+  }, [filteredWords, visibleLimit]);
 
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
-  }, [search, filter]);
+  }, [search, filter, cefrFilter]);
 
   const getNextReviewLabel = (wordId: number): string => {
     const p = progressMap.get(wordId);
@@ -344,7 +473,7 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
               { id: 'all' as const, label: 'همه' },
               { id: 'learning' as const, label: 'در حال یادگیری' },
               { id: 'mastered_skip' as const, label: 'بلدم' },
-              { id: 'parked' as const, label: 'لجوج / کنارگذاشته' },
+              { id: 'parked' as const, label: 'سخت / کنارگذاشته' },
             ].map((f) => (
               <button
                 key={f.id}
@@ -361,71 +490,164 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
             ))}
           </div>
 
-          {/* Word Cards */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            {filteredWords.slice(0, visibleLimit).map((w) => {
-              const prog = progressMap.get(w.id);
-              const ipas = ipaMap.get(w.id);
-              const shownIpa = (settings.accent === 'uk' ? ipas?.uk : ipas?.us) || ipas?.us || ipas?.uk || '';
-              const isExact = w.cefr_confidence === 'exact_word';
-
+          {/* CEFR Level Section Pills */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            <button
+              type="button"
+              onClick={() => setCefrFilter('all')}
+              className={`px-3 py-1.5 rounded-full text-[11px] font-extrabold whitespace-nowrap transition active:scale-95 shrink-0 ${
+                cefrFilter === 'all'
+                  ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
+                  : 'bg-white text-zinc-600 border border-zinc-200/80 dark:bg-white/10 dark:text-zinc-200 dark:border-white/10'
+              }`}
+            >
+              همهٔ سطوح
+            </button>
+            {CEFR_LEVELS.map((lvl) => {
+              const stat = cefrStats.get(lvl.id) ?? { total: 0, learned: 0 };
+              const active = cefrFilter === lvl.id;
               return (
-                <div
-                  key={w.id}
-                  onClick={() => onOpenWord(w.id)}
-                  className="joy-card cursor-pointer rounded-[24px] p-4 flex items-center justify-between gap-3 transition duration-200 active:scale-[0.97] hover:-translate-y-0.5"
+                <button
+                  key={lvl.id}
+                  type="button"
+                  onClick={() => setCefrFilter(lvl.id)}
+                  className={`px-3 py-1.5 rounded-full text-[11px] font-extrabold whitespace-nowrap transition active:scale-95 shrink-0 tabular-nums ${
+                    active
+                      ? 'bg-sky-600 text-white shadow-sm'
+                      : 'bg-white text-zinc-600 border border-zinc-200/80 dark:bg-white/10 dark:text-zinc-200 dark:border-white/10'
+                  }`}
                 >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span dir={activeCourse.textDirection} className="font-en text-base font-black">
-                        {w.word}
+                  <span className="font-en">{lvl.id}</span>
+                  <span className="opacity-75 mr-1">
+                    {toFaDigits(stat.learned)}/{toFaDigits(stat.total)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Color Legend */}
+          <div className="flex items-center gap-3 flex-wrap px-1 text-[10px] font-bold text-zinc-500 dark:text-zinc-400">
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/70" />
+              بلدم
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-sky-500/70" />
+              یادگرفته‌شده
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-violet-500/70" />
+              در حال یادگیری
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-500/70" />
+              سخت
+            </span>
+          </div>
+
+          {/* Word Cards Grouped by CEFR Level */}
+          <div className="space-y-4">
+            {groupedVisibleWords.map((group) => {
+              const stat = cefrStats.get(group.cefr) ?? { total: group.items.length, learned: 0 };
+              return (
+                <section key={group.cefr} className="space-y-2.5">
+                  <div className="flex items-center justify-between px-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-en text-xs font-black px-2.5 py-0.5 rounded-full bg-zinc-900 text-white dark:bg-white dark:text-zinc-950">
+                        {group.cefr}
                       </span>
-                      {shownIpa && (
-                        <span dir="ltr" className="font-en text-[11px] text-zinc-500 dark:text-zinc-400">
-                          {shownIpa}
-                        </span>
-                      )}
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                          isExact
-                            ? 'bg-sky-500/12 text-sky-700 dark:bg-sky-500/22 dark:text-sky-200'
-                            : 'bg-zinc-200/80 text-zinc-600 dark:bg-white/12 dark:text-zinc-300'
-                        }`}
-                      >
-                        {isExact ? w.cefr : `~${w.cefr} تخمینی`}
+                      <span className="text-xs font-bold text-zinc-600 dark:text-zinc-300">
+                        {group.label}
                       </span>
-                      {prog?.status === 'parked' && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:bg-amber-500/22 dark:text-amber-200">
-                          لجوج
-                        </span>
-                      )}
                     </div>
-                    <p className="text-xs font-semibold truncate text-zinc-600 dark:text-zinc-300">
-                      {w.translation_fa}
-                    </p>
-                    <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
-                      مرور بعدی: {getNextReviewLabel(w.id)}
-                    </p>
+                    <span className="text-[10px] font-bold text-zinc-500 dark:text-zinc-400 tabular-nums">
+                      {toFaDigits(stat.learned)} یادگرفته‌شده از {toFaDigits(stat.total)}
+                    </span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void playPronunciation({
-                        text: w.word,
-                        preferredLocale: settings.accent,
-                        langTag: resolveCourseLangTag(activeCourse.id, settings.accent),
-                        supportsLocalExampleTts: activeCourse.supportsLocalExampleTts,
-                        quietMode,
-                      });
-                    }}
-                    className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:scale-90 transition bg-violet-500/12 text-violet-600 dark:bg-violet-500/22 dark:text-fuchsia-300"
-                    aria-label={`پخش تلفظ ${w.word}`}
-                  >
-                    <Volume2 className="w-4 h-4" />
-                  </button>
-                </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                    {group.items.map((w) => {
+                      const prog = progressMap.get(w.id);
+                      const ipas = ipaMap.get(w.id);
+                      const shownIpa =
+                        (settings.accent === 'uk' ? ipas?.uk : ipas?.us) ||
+                        ipas?.us ||
+                        ipas?.uk ||
+                        '';
+                      const isExact = w.cefr_confidence === 'exact_word';
+                      const visuals = getWordStatusVisuals(prog?.status);
+
+                      return (
+                        <div
+                          key={w.id}
+                          onClick={() => onOpenWord(w.id)}
+                          className={`${visuals.cardClass} cursor-pointer rounded-[24px] p-4 flex items-center justify-between gap-3 transition duration-200 active:scale-[0.97] hover:-translate-y-0.5`}
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                dir={activeCourse.textDirection}
+                                className={`font-en text-base font-black ${visuals.wordClass}`}
+                              >
+                                {w.word}
+                              </span>
+                              {shownIpa && (
+                                <span
+                                  dir="ltr"
+                                  className="font-en text-[11px] text-zinc-500 dark:text-zinc-400"
+                                >
+                                  {shownIpa}
+                                </span>
+                              )}
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                  isExact
+                                    ? 'bg-sky-500/12 text-sky-700 dark:bg-sky-500/22 dark:text-sky-200'
+                                    : 'bg-zinc-200/80 text-zinc-600 dark:bg-white/12 dark:text-zinc-300'
+                                }`}
+                              >
+                                {isExact ? w.cefr : `~${w.cefr} تخمینی`}
+                              </span>
+                              {visuals.badgeLabel && (
+                                <span
+                                  className={`inline-flex items-center gap-0.5 text-[10px] font-bold px-2 py-0.5 rounded-full ${visuals.badgeClass}`}
+                                >
+                                  {visuals.showCheck && <Check className="w-3 h-3" />}
+                                  <span>{visuals.badgeLabel}</span>
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs font-semibold truncate text-zinc-600 dark:text-zinc-300">
+                              {w.translation_fa}
+                            </p>
+                            <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                              مرور بعدی: {getNextReviewLabel(w.id)}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void playPronunciation({
+                                text: w.word,
+                                preferredLocale: settings.accent,
+                                langTag: resolveCourseLangTag(activeCourse.id, settings.accent),
+                                supportsLocalExampleTts: activeCourse.supportsLocalExampleTts,
+                                quietMode,
+                              });
+                            }}
+                            className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:scale-90 transition bg-violet-500/12 text-violet-600 dark:bg-violet-500/22 dark:text-fuchsia-300"
+                            aria-label={`پخش تلفظ ${w.word}`}
+                          >
+                            <Volume2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
               );
             })}
           </div>
@@ -706,10 +928,13 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
             </div>
           </section>
 
-          {/* Italian Kitten TTS 2 Nano (lazy download, offline cache, 4 voices) */}
+          {/* Language-specific Kitten TTS 2 Nano Card (shows EN voices for English, IT voices for Italian) */}
           <ItalianTtsSettingsCard
+            lang={activeCourse.sourceLanguage === 'it' ? 'it' : 'en'}
+            selectedEnglishVoice={settings.english_voice}
             selectedVoice={settings.italian_voice}
             quietMode={quietMode}
+            onSelectEnglishVoice={(voice) => void patchSettings({ english_voice: voice })}
             onSelectVoice={(voice) => void patchSettings({ italian_voice: voice })}
             onTriggerToast={onTriggerToast}
           />
@@ -770,16 +995,51 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
                 <div>
                   <p className="text-xs font-bold">فقط یک یادآوری آرام روزانه</p>
                   <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
-                    ساعت {toFaDigits(settings.reminder_hour)}:۰۰ · بدون اعلان تهدیدآمیز
+                    ساعت {toFaDigits(settings.reminder_hour)}:۰۰ ·{' '}
+                    {notifStatus === 'granted'
+                      ? 'مجوز اعلان فعال است'
+                      : notifStatus === 'denied'
+                      ? 'مسدود شده در تنظیمات مرورگر'
+                      : notifStatus === 'unsupported'
+                      ? 'این مرورگر از اعلان پشتیبانی نمی‌کند'
+                      : 'با فعال کردن، اجازهٔ اعلان گرفته می‌شود'}
                   </p>
                 </div>
               </div>
               <ToggleSwitch
-                checked={settings.reminder_enabled}
+                checked={settings.reminder_enabled && notifStatus === 'granted'}
                 label="یادآوری آرام روزانه"
-                onChange={() =>
-                  void patchSettings({ reminder_enabled: !settings.reminder_enabled })
-                }
+                onChange={() => {
+                  const turningOn = !(settings.reminder_enabled && notifStatus === 'granted');
+                  if (!turningOn) {
+                    void patchSettings({ reminder_enabled: false }, 'یادآوری روزانه خاموش شد.');
+                    return;
+                  }
+                  void requestNotificationPermission().then(async (status) => {
+                    setNotifStatus(status);
+                    if (status === 'granted') {
+                      await patchSettings(
+                        { reminder_enabled: true },
+                        'یادآوری روزانه فعال شد.'
+                      );
+                      void showLocalNotification(
+                        'یادآوری آرام joy فعال شد',
+                        `هر روز ساعت ${toFaDigits(settings.reminder_hour)}:۰۰ یک یادآوری کوتاه دریافت می‌کنی.`
+                      );
+                    } else if (status === 'denied') {
+                      await patchSettings({ reminder_enabled: false });
+                      onTriggerToast(
+                        'مجوز اعلان رد شده است؛ از آیکون قفل کنار آدرس مرورگر اجازهٔ اعلان را فعال کن.'
+                      );
+                    } else if (status === 'default') {
+                      await patchSettings({ reminder_enabled: false });
+                      onTriggerToast('اجازهٔ اعلان داده نشد؛ هر زمان خواستی دوباره امتحان کن.');
+                    } else {
+                      await patchSettings({ reminder_enabled: false });
+                      onTriggerToast('این مرورگر از اعلان پشتیبانی نمی‌کند.');
+                    }
+                  });
+                }}
               />
             </div>
           </section>
@@ -1080,23 +1340,28 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
             </button>
 
             {showAdvanced && (
-              <div className="joy-pop pt-1 flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                  سقف کلمهٔ جدید حالت معمولی:
-                </span>
-                <div className="flex items-center gap-2">
+              <div className="joy-pop pt-2 border-t border-zinc-200/70 dark:border-white/10 flex items-center justify-between gap-3 flex-wrap">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-bold text-zinc-700 dark:text-zinc-200">
+                    تعداد کلمهٔ تازه در هر جلسه
+                  </p>
+                  <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                    در حالت «معمولی»، هر روز این تعداد کلمهٔ جدید یاد می‌گیری.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
                   {[3, 5, 7].map((n) => (
                     <button
                       key={n}
                       type="button"
                       onClick={() => void patchSettings({ new_words_cap_normal: n })}
-                      className={`w-8 h-8 rounded-xl text-xs font-black transition active:scale-90 tabular-nums ${
+                      className={`px-3 h-8 rounded-xl text-xs font-black transition active:scale-90 tabular-nums ${
                         settings.new_words_cap_normal === n
-                          ? 'bg-violet-600 text-white'
+                          ? 'bg-violet-600 text-white shadow-sm'
                           : 'bg-zinc-100 text-zinc-700 dark:bg-white/10 dark:text-zinc-200'
                       }`}
                     >
-                      {toFaDigits(n)}
+                      {toFaDigits(n)} کلمه
                     </button>
                   ))}
                 </div>

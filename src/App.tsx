@@ -32,6 +32,7 @@ import { evaluateLoadGovernor, softRescheduleQueue } from './domain/loadGovernor
 import { getActivePhrases } from './domain/phraseQueue';
 import { buildSessionPlan } from './domain/sessionPlanner';
 import { LeitnerView } from './features/leitner/LeitnerView';
+import { MovieView } from './features/movie/MovieView';
 import { ProgressView } from './features/progress/ProgressView';
 import { SessionView } from './features/session/SessionView';
 import { TodayView } from './features/today/TodayView';
@@ -104,6 +105,7 @@ export default function App() {
   const [showQuickLevel, setShowQuickLevel] = useState(false);
   const [showTodayMirror, setShowTodayMirror] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showMovieView, setShowMovieView] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const triggerToast = useCallback((message: string, undoAction: (() => void) | null = null) => {
@@ -556,6 +558,30 @@ export default function App() {
             await loadAllState();
           }}
         />
+      ) : showMovieView ? (
+        <main
+          key="movie"
+          className="relative z-10 w-full max-w-[460px] md:max-w-[780px] lg:max-w-[960px] mx-auto px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-16"
+        >
+          <MovieView
+            settings={settings}
+            courseLabel={
+              activeCourse.sourceLanguage === 'it'
+                ? 'ایتالیایی'
+                : activeCourse.sourceLanguage === 'en'
+                ? 'انگلیسی'
+                : activeCourse.nativeName
+            }
+            sourceLangCode={activeCourse.sourceLanguage}
+            lexiconIndex={lexiconIndex}
+            progressMap={progressMap}
+            wordSheetOpen={selectedWordId !== null || Boolean(lookupTerm)}
+            onOpenWord={openWordById}
+            onLookupTerm={openWordByTerm}
+            onClose={() => setShowMovieView(false)}
+            onTriggerToast={triggerToast}
+          />
+        </main>
       ) : (
         <>
           <main
@@ -588,6 +614,7 @@ export default function App() {
                 onNavigate={handleNavSelect}
                 onOpenPhrases={() => setShowPhraseQueue(true)}
                 onOpenQuickLevel={() => setShowQuickLevel(true)}
+                onOpenMovie={() => setShowMovieView(true)}
               />
             )}
 
@@ -722,6 +749,7 @@ export default function App() {
         settings={settings}
         quietMode={quietMode}
         savedPhrases={savedPhrases}
+        leitnerBox1Count={leitnerSummary.boxes[0]?.total ?? 0}
         onClose={() => {
           setSelectedWordId(null);
           setLookupTerm(null);

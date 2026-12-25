@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Bookmark,
@@ -13,7 +13,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { AudioModePill, StripedLiquidBar } from '../../components/JoyVisuals';
+import { StripedLiquidBar } from '../../components/JoyVisuals';
 import { db } from '../../data/db';
 import { saveProgressAndEvent, upsertSavedPhrase } from '../../data/repository';
 import { getCourseProfile, resolveCourseLangTag } from '../../domain/courses';
@@ -21,15 +21,18 @@ import { getLearningDay } from '../../domain/dayBoundary';
 import { scheduleFsrs } from '../../domain/fsrs';
 import {
   LEITNER_BOXES,
+  LEITNER_BOX_LIMITS,
   LEITNER_INTERVAL_LABELS_FA,
   LeitnerBox,
   LeitnerCardItem,
   LeitnerSourceFilter,
+  MAX_LEITNER_CARDS,
   buildLeitnerCards,
+  canAddLeitnerCard,
   reviewPhraseLeitner,
   summarizeLeitnerBoxes,
 } from '../../domain/leitner';
-import { canAddActivePhrase, createSavedPhrase, MAX_ACTIVE_PHRASES } from '../../domain/phraseQueue';
+import { createSavedPhrase } from '../../domain/phraseQueue';
 import { playPronunciation, playRewardChime } from '../../services/audio';
 import {
   QuietMode,
@@ -110,6 +113,7 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
   const [wrongCount, setWrongCount] = useState(0);
   const [roundDone, setRoundDone] = useState(false);
   const [busyAnswer, setBusyAnswer] = useState(false);
+  const lastAutoPlayedCardRef = useRef<string | null>(null);
 
   const activeCourse = getCourseProfile(settings.current_course_id);
   const now = useMemo(() => new Date(), [savedPhrases, progressList, reviewQueue]);
@@ -150,6 +154,23 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
     });
   };
 
+  // Auto-play term once whenever user lands on a new Leitner review card
+  const currentReviewCardKey =
+    reviewQueue && !roundDone && reviewQueue[reviewIdx]
+      ? `${reviewQueue[reviewIdx].key}-${reviewIdx}`
+      : null;
+  const currentReviewCardTerm =
+    reviewQueue && !roundDone && reviewQueue[reviewIdx]
+      ? reviewQueue[reviewIdx].term
+      : '';
+
+  useEffect(() => {
+    if (!currentReviewCardKey || !currentReviewCardTerm || quietMode === 'silent') return;
+    if (lastAutoPlayedCardRef.current === currentReviewCardKey) return;
+    lastAutoPlayedCardRef.current = currentReviewCardKey;
+    handlePlayTerm(currentReviewCardTerm);
+  }, [currentReviewCardKey, currentReviewCardTerm, quietMode]);
+
   const handleAddPhrase = async (e: React.FormEvent) => {
     e.preventDefault();
     const term = newTerm.trim();
@@ -164,10 +185,11 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
       return;
     }
 
-    const check = canAddActivePhrase(savedPhrases);
+    const box1Count = summary.boxes[0]?.total ?? 0;
+    const check = canAddLeitnerCard(box1Count);
     if (!check.allowed) {
       onTriggerToast(
-        `صف عبارات فعال پر است (${toFaDigits(MAX_ACTIVE_PHRASES)} مورد)؛ یکی را آرشیو کن تا جا باز شود.`
+        `ظرفیت جعبهٔ ۱ (هر روز) پر است (${toFaDigits(MAX_LEITNER_CARDS)} کارت)؛ چند کارت را مرور کن تا به جعبه‌های بعدی بروند.`
       );
       return;
     }
@@ -203,9 +225,12 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
   };
 
   const handleRestorePhrase = async (phrase: SavedPhrase) => {
-    const check = canAddActivePhrase(savedPhrases);
+    const box1Count = summary.boxes[0]?.total ?? 0;
+    const check = canAddLeitnerCard(box1Count);
     if (!check.allowed) {
-      onTriggerToast(`صف عبارات فعال پر است (${toFaDigits(MAX_ACTIVE_PHRASES)} مورد).`);
+      onTriggerToast(
+        `ظرفیت جعبهٔ ۱ (هر روز) پر است (${toFaDigits(MAX_LEITNER_CARDS)} کارت).`
+      );
       return;
     }
     await upsertSavedPhrase({
@@ -243,6 +268,45 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
     setRevealed(false);
     setRoundDone(false);
     onDataChanged();
+  };
+
+  const handleRemoveCardFromLeitner = async (card: LeitnerCardItem) => {
+    if (!reviewQueue || busyAnswer) return;
+    setBusyAnswer(true);
+    try {
+      const stamp = new Date();
+      if (card.kind === 'phrase' && card.phrase) {
+        const original = card.phrase;
+        await upsertSavedPhrase({ ...original, status: 'archived' });
+        onTriggerToast(`«${card.term}» از لایتنر حذف شد`, () => {
+          void upsertSavedPhrase(original).then(onDataChanged);
+        });
+      } else if (card.kind === 'word' && card.progress) {
+        const original = card.progress;
+        await saveProgressAndEvent({
+          ...original,
+          status: 'parked',
+          due_at: null,
+          updated_at: stamp.toISOString(),
+        });
+        onTriggerToast(`«${card.term}» به‌عنوان سخت کنار گذاشته شد و از لایتنر حذف شد`, () => {
+          void saveProgressAndEvent(original).then(onDataChanged);
+        });
+      }
+
+      const nextQueue = reviewQueue.filter((c, i) => i < reviewIdx || c.key !== card.key);
+      if (reviewIdx >= nextQueue.length) {
+        setReviewQueue(nextQueue);
+        setRoundDone(true);
+        onDataChanged();
+      } else {
+        setReviewQueue(nextQueue);
+        setRevealed(false);
+        onDataChanged();
+      }
+    } finally {
+      setBusyAnswer(false);
+    }
   };
 
   const handleAnswer = async (knew: boolean) => {
@@ -344,7 +408,6 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
                 ? 'پایان دور'
                 : `${toFaDigits(reviewIdx + 1)} / ${toFaDigits(reviewQueue.length)}`}
             </span>
-            <AudioModePill quietMode={quietMode} onCycle={onCycleQuietMode} compact />
           </div>
         </header>
 
@@ -385,36 +448,48 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
           </section>
         ) : activeCard ? (
           <div key={`${activeCard.key}-${reviewIdx}`} className="joy-enter space-y-3.5">
-            <article className="joy-card rounded-[32px] p-6 min-h-[290px] flex flex-col justify-between gap-5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold ${BOX_TONES[activeCard.box].badge}`}>
+            <article className="joy-card rounded-[32px] p-5 sm:p-6 min-h-[340px] flex flex-col justify-between gap-6">
+              {/* Clean Card Header: Box Badge + Audio + Trash (Remove from Leitner) */}
+              <div className="flex items-center justify-between gap-2">
+                <span className={`px-3 py-1 rounded-full text-[11px] font-extrabold ${BOX_TONES[activeCard.box].badge}`}>
                   جعبهٔ {toFaDigits(activeCard.box)} · {LEITNER_INTERVAL_LABELS_FA[activeCard.box]}
                 </span>
-                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-zinc-100 text-zinc-600 dark:bg-white/10 dark:text-zinc-300">
-                  {activeCard.kind === 'phrase' ? 'عبارت ذخیره‌شده' : 'واژهٔ یادگیری'}
-                </span>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={quietMode === 'silent'}
+                    onClick={() => handlePlayTerm(activeCard.term)}
+                    aria-label="پخش تلفظ"
+                    title="پخش تلفظ"
+                    className="w-9 h-9 rounded-full bg-violet-500/10 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-200 flex items-center justify-center active:scale-90 transition disabled:opacity-40"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAnswer}
+                    onClick={() => void handleRemoveCardFromLeitner(activeCard)}
+                    aria-label="سخت · حذف از لایتنر"
+                    title="سخت · حذف از لایتنر"
+                    className="w-9 h-9 rounded-full bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 dark:bg-rose-500/18 dark:text-rose-300 flex items-center justify-center active:scale-90 transition disabled:opacity-40"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
-              <div className="text-center space-y-3 py-2">
+              {/* Main Word + Revealed Meaning */}
+              <div className="text-center space-y-4 my-auto py-4">
                 <p
                   dir={activeCourse.textDirection}
-                  className="font-en text-3xl sm:text-4xl font-black tracking-tight break-words"
+                  className="font-en text-4xl sm:text-5xl font-black tracking-tight break-words text-zinc-900 dark:text-white"
                 >
                   {activeCard.term}
                 </p>
 
-                <button
-                  type="button"
-                  disabled={quietMode === 'silent'}
-                  onClick={() => handlePlayTerm(activeCard.term)}
-                  className="mx-auto inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-violet-500/12 text-violet-700 dark:bg-violet-500/22 dark:text-fuchsia-200 text-xs font-bold active:scale-95 transition disabled:opacity-40"
-                >
-                  <Volume2 className="w-4 h-4" />
-                  <span>پخش تلفظ</span>
-                </button>
-
-                {revealed && (
-                  <div className="joy-pop pt-4 mt-2 border-t border-zinc-200/70 dark:border-white/10 space-y-2">
+                {revealed ? (
+                  <div className="joy-pop mx-auto max-w-sm rounded-2xl px-4 py-3.5 bg-zinc-50 border border-zinc-200/70 dark:bg-white/[0.06] dark:border-white/10 space-y-2">
                     <p className="text-lg font-extrabold text-zinc-900 dark:text-white leading-relaxed">
                       {activeCard.translationFa}
                     </p>
@@ -422,49 +497,54 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onOpenWord(activeCard.word!.id)}
-                        className="text-[11px] font-bold text-violet-600 dark:text-fuchsia-300 hover:underline"
+                        className="text-[11px] font-bold text-violet-600 dark:text-violet-300 hover:underline"
                       >
                         مشاهدهٔ جزئیات و مثال‌ها
                       </button>
                     )}
                   </div>
+                ) : (
+                  <p className="text-xs text-zinc-400 dark:text-zinc-500">
+                    قبل از دیدن معنی، در ذهنت یادآوری کن
+                  </p>
                 )}
               </div>
 
+              {/* Footer Actions */}
               {!revealed ? (
                 <button
                   type="button"
                   onClick={() => setRevealed(true)}
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-l from-violet-600 to-fuchsia-500 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-lg shadow-violet-500/25 active:scale-[0.98] transition"
+                  className="w-full py-4 rounded-2xl bg-gradient-to-l from-violet-600 to-indigo-600 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-lg shadow-indigo-500/25 active:scale-[0.98] transition"
                 >
                   <Eye className="w-4 h-4" />
                   <span>نمایش معنی</span>
                 </button>
               ) : (
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
                     disabled={busyAnswer}
                     onClick={() => void handleAnswer(false)}
-                    className="py-3.5 rounded-2xl bg-rose-500/12 text-rose-700 border border-rose-500/30 dark:bg-rose-500/20 dark:text-rose-200 text-xs sm:text-sm font-extrabold active:scale-95 transition disabled:opacity-50 flex flex-col items-center gap-0.5"
+                    className="py-3.5 px-3 rounded-2xl bg-rose-500/10 hover:bg-rose-500/15 text-rose-700 border border-rose-500/25 dark:bg-rose-500/18 dark:text-rose-200 text-xs sm:text-sm font-extrabold active:scale-95 transition disabled:opacity-50 flex flex-col items-center gap-1"
                   >
-                    <span className="inline-flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1.5">
                       <RotateCcw className="w-3.5 h-3.5" />
                       بلد نبودم
                     </span>
-                    <span className="text-[10px] opacity-80">برگشت به جعبهٔ ۱</span>
+                    <span className="text-[10px] font-semibold opacity-80">برگشت به جعبهٔ ۱</span>
                   </button>
                   <button
                     type="button"
                     disabled={busyAnswer}
                     onClick={() => void handleAnswer(true)}
-                    className="py-3.5 rounded-2xl bg-emerald-600 text-white text-xs sm:text-sm font-extrabold shadow-md shadow-emerald-500/25 active:scale-95 transition disabled:opacity-50 flex flex-col items-center gap-0.5"
+                    className="py-3.5 px-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-extrabold shadow-md shadow-emerald-600/25 active:scale-95 transition disabled:opacity-50 flex flex-col items-center gap-1"
                   >
-                    <span className="inline-flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1.5">
                       <Check className="w-4 h-4" />
                       بلد بودم
                     </span>
-                    <span className="text-[10px] opacity-90">
+                    <span className="text-[10px] font-semibold opacity-90">
                       {activeCard.box >= 5
                         ? 'تثبیت در جعبهٔ ۵'
                         : `انتقال به جعبهٔ ${toFaDigits(activeCard.box + 1)}`}
@@ -550,9 +630,9 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
         </div>
         <div className="joy-card rounded-[22px] p-3 text-center">
           <p className="text-xl font-black text-violet-600 dark:text-fuchsia-300 tabular-nums">
-            {toFaDigits(summary.activePhrasesCount)}/{toFaDigits(MAX_ACTIVE_PHRASES)}
+            {toFaDigits(summary.boxes[0]?.total ?? 0)}/{toFaDigits(LEITNER_BOX_LIMITS[1] ?? MAX_LEITNER_CARDS)}
           </p>
-          <p className="text-[10px] font-bold text-zinc-500 dark:text-zinc-400">عبارات ذخیره‌شده</p>
+          <p className="text-[10px] font-bold text-zinc-500 dark:text-zinc-400">ظرفیت جعبهٔ ۱</p>
         </div>
         <div className="joy-card rounded-[22px] p-3 text-center">
           <p className="text-xl font-black text-emerald-600 dark:text-emerald-300 tabular-nums">
@@ -595,6 +675,11 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
                 <span className="text-[10px] font-extrabold opacity-85">جعبه {toFaDigits(b.box)}</span>
                 <span className="text-base font-black tabular-nums leading-none">
                   {toFaDigits(b.total)}
+                  {LEITNER_BOX_LIMITS[b.box] !== null && (
+                    <span className="text-[9px] font-bold opacity-60">
+                      /{toFaDigits(LEITNER_BOX_LIMITS[b.box]!)}
+                    </span>
+                  )}
                 </span>
                 <span
                   className={`text-[9px] font-bold leading-tight ${
@@ -642,34 +727,22 @@ export const LeitnerView: React.FC<LeitnerViewProps> = ({
         <Sparkles className="w-5 h-5 shrink-0 opacity-90" />
       </button>
 
-      {/* Source Filter Switcher */}
+      {/* Source Filter Switcher (Unified Leitner Box + Archive) */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-        {(
-          [
-            { id: 'all', label: `همه (${toFaDigits(summary.totalCards)})` },
-            { id: 'phrases', label: `ذخیره‌شده (${toFaDigits(summary.activePhrasesCount)})` },
-            { id: 'words', label: `واژگان درس (${toFaDigits(summary.learningWordsCount)})` },
-          ] as { id: LeitnerSourceFilter; label: string }[]
-        ).map((tab) => {
-          const active = !showArchived && sourceFilter === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => {
-                setShowArchived(false);
-                setSourceFilter(tab.id);
-              }}
-              className={`px-3.5 py-2 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 transition active:scale-95 ${
-                active
-                  ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
-                  : 'joy-glass text-zinc-600 dark:text-zinc-300'
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
+        <button
+          type="button"
+          onClick={() => {
+            setShowArchived(false);
+            setSourceFilter('all');
+          }}
+          className={`px-3.5 py-2 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 transition active:scale-95 ${
+            !showArchived
+              ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
+              : 'joy-glass text-zinc-600 dark:text-zinc-300'
+          }`}
+        >
+          همهٔ کارت‌ها ({toFaDigits(summary.totalCards)})
+        </button>
 
         <button
           type="button"
