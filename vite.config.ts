@@ -23,7 +23,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'prompt',
+        registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
@@ -63,7 +63,7 @@ export default defineConfig(() => {
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/data\//, /^\/version\.json/],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
-          globIgnores: ['**/language_words_*.json', '**/packs/*.json', '**/words-index.json', '**/courses/**', '**/version.json'],
+          globIgnores: ['**/language_words_*.json', '**/packs/*.json', '**/words-index.json', '**/courses/**', '**/version.json', '**/vendor/kitten-tts/**', '**/ort-wasm*', '**/ort*.js', '**/espeak-ng-*.js', '**/*.wasm'],
           maximumFileSizeToCacheInBytes: 15 * 1024 * 1024,
           runtimeCaching: [
             {

@@ -38,16 +38,6 @@ import {
 import { LexiconSearchIndex, searchLexicon } from '../../domain/lexiconIndex';
 import { playPronunciation } from '../../services/audio';
 import {
-  APP_BUILD_ID,
-  APP_BUILT_AT,
-  APP_VERSION,
-  applyUpdate,
-  checkForUpdate,
-  forceRefreshApp,
-  getPwaUpdateState,
-  usePwaUpdate,
-} from '../../services/pwaUpdate';
-import {
   CloudUser,
   clearCloudSession,
   getLastCloudSyncedAt,
@@ -134,7 +124,6 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
   const [cloudName, setCloudName] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
-  const pwaUpdate = usePwaUpdate();
 
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const contentInputRef = useRef<HTMLInputElement | null>(null);
@@ -1059,111 +1048,6 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
             {cloudError && (
               <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">{cloudError}</p>
             )}
-          </section>
-
-          {/* App Update & Cache Refresh */}
-          <section className="joy-card rounded-[26px] p-4 space-y-3 lg:col-span-2">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <RefreshCw
-                  className={`w-4 h-4 text-violet-500 dark:text-violet-300 ${
-                    pwaUpdate.checking || pwaUpdate.updating ? 'animate-spin' : ''
-                  }`}
-                />
-                <div>
-                  <h3 className="text-xs font-extrabold">بروزرسانی برنامه</h3>
-                  <p className="text-[10px] text-zinc-500 dark:text-zinc-400 font-en">
-                    v{APP_VERSION} · {APP_BUILD_ID.slice(-6)}
-                    {APP_BUILT_AT
-                      ? ` · ${new Date(APP_BUILT_AT).toLocaleDateString('fa-IR')}`
-                      : ''}
-                  </p>
-                </div>
-              </div>
-
-              <span
-                className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold ${
-                  pwaUpdate.needRefresh
-                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                    : pwaUpdate.status === 'offline'
-                    ? 'bg-zinc-500/15 text-zinc-600 dark:text-zinc-300'
-                    : pwaUpdate.status === 'error'
-                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                }`}
-              >
-                {pwaUpdate.updating
-                  ? 'در حال بروزرسانی...'
-                  : pwaUpdate.checking
-                  ? 'در حال بررسی...'
-                  : pwaUpdate.needRefresh
-                  ? 'نسخهٔ جدید آماده است'
-                  : pwaUpdate.status === 'upToDate'
-                  ? 'برنامه بروز است'
-                  : pwaUpdate.status === 'offline'
-                  ? 'آفلاین'
-                  : pwaUpdate.status === 'error'
-                  ? 'خطا در بررسی'
-                  : 'آمادهٔ بررسی'}
-              </span>
-            </div>
-
-            <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              اگر نسخهٔ قبلی را روی گوشی یا مرورگر نصب کرده‌اید، با زدن دکمهٔ زیر آخرین آپدیت برنامه دریافت می‌شود بدون اینکه پیشرفت، واژگان یا یادداشت‌هایتان پاک شود.
-            </p>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              {pwaUpdate.needRefresh ? (
-                <button
-                  type="button"
-                  disabled={pwaUpdate.updating}
-                  onClick={() => void applyUpdate()}
-                  className="flex-1 min-w-[180px] py-2.5 px-4 rounded-2xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 bg-gradient-to-l from-violet-600 to-fuchsia-600 text-white shadow-md shadow-violet-600/25 active:scale-95 transition disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${pwaUpdate.updating ? 'animate-spin' : ''}`} />
-                  <span>
-                    {pwaUpdate.updating ? 'در حال دریافت آخرین نسخه...' : 'دریافت آخرین بروزرسانی'}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={pwaUpdate.checking || pwaUpdate.updating}
-                  onClick={async () => {
-                    const found = await checkForUpdate({ silent: false });
-                    if (found) {
-                      onTriggerToast('نسخهٔ جدید joy پیدا شد!');
-                    } else {
-                      const st = getPwaUpdateState().status;
-                      onTriggerToast(
-                        st === 'offline'
-                          ? 'برای بررسی بروزرسانی به اینترنت متصل شوید.'
-                          : st === 'error'
-                          ? 'خطا در بررسی نسخهٔ جدید. دوباره تلاش کنید.'
-                          : 'شما آخرین نسخه را دارید!'
-                      );
-                    }
-                  }}
-                  className="flex-1 min-w-[180px] py-2.5 px-4 rounded-2xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 active:scale-95 transition disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${pwaUpdate.checking ? 'animate-spin' : ''}`} />
-                  <span>{pwaUpdate.checking ? 'در حال بررسی...' : 'بررسی نسخهٔ جدید'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                disabled={pwaUpdate.updating}
-                onClick={() => {
-                  onTriggerToast('در حال پاکسازی کش برنامه و بارگذاری آخرین نسخه...');
-                  void forceRefreshApp();
-                }}
-                className="px-3.5 py-2.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-zinc-100 text-zinc-700 dark:bg-white/10 dark:text-zinc-200 active:scale-95 transition disabled:opacity-50"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>آپدیت اجباری</span>
-              </button>
-            </div>
           </section>
 
           {/* Content Filter & Advanced Settings */}
