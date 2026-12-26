@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, Layers, Play, Settings, TrendingUp } from 'lucide-react';
+import { BookOpen, Home, Layers, Play, TrendingUp } from 'lucide-react';
 
 export type NavTab = 'today' | 'session_launch' | 'leitner' | 'progress' | 'words';
 
@@ -20,7 +20,7 @@ const NAV_ITEMS: {
   { id: 'session_launch', label: 'جلسه', icon: Play, isAction: true },
   { id: 'leitner', label: 'لایتنر', icon: Layers },
   { id: 'progress', label: 'پیشرفت', icon: TrendingUp },
-  { id: 'words', label: 'واژگان', icon: Settings },
+  { id: 'words', label: 'واژگان', icon: BookOpen },
 ];
 
 export const LiquidGlassNav: React.FC<LiquidGlassNavProps> = ({

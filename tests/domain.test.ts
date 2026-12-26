@@ -23,11 +23,25 @@ import {
 import {
   buildLeitnerCards,
   canAddLeitnerCard,
+  canAddNewPhraseToday,
+  findDuplicatePhrase,
   getPhraseLeitnerBox,
   getProgressLeitnerBox,
+  GRADUATION_STABILITY_DAYS,
+  isCardLeech,
+  isPhraseGraduated,
+  isProgressGraduated,
+  mirrorProgressToPhrase,
+  normalizePhraseKey,
+  resolveLastFreeReviewDay,
   reviewPhraseLeitner,
   summarizeLeitnerBoxes,
 } from '../src/domain/leitner';
+import {
+  createInitialLeitnerSessionState,
+  getActiveSessionCard,
+  leitnerSessionReducer,
+} from '../src/domain/leitnerSessionReducer';
 import {
   buildSessionPlan,
   isSessionResumable,
@@ -687,23 +701,34 @@ test('voice engine catalog computes exact fresh and incremental download sizes f
   assert.equal(cachedIt[1].requiresDownload, false);
 });
 
-test('leitner 5-box progression advances on success, resets to box 1 on miss, and summarizes saved + learning cards', () => {
+test('leitner unified FSRS engine advances phrases, uses soft drop on lapse, and summarizes saved + learning cards', () => {
   const now = new Date('2026-12-22T10:00:00.000Z');
   const legacyPhrase = createSavedPhrase('take your time', 'عجله نکن', null, [], now, 'en-fa');
   assert.equal(getPhraseLeitnerBox(legacyPhrase), 1);
 
-  const box2 = reviewPhraseLeitner(legacyPhrase, true, now);
-  assert.equal(box2.leitner_box, 2);
-  assert.equal(box2.reps, 1);
-  assert.equal(box2.last_result, 'correct');
+  const afterGood = reviewPhraseLeitner(legacyPhrase, true, now);
+  assert.equal(afterGood.leitner_box, 2);
+  assert.equal(afterGood.reps, 1);
+  assert.equal(afterGood.last_result, 'correct');
+  assert.equal(afterGood.schedule_source, 'fsrs');
+  assert.ok((afterGood.stability ?? 0) >= 2);
 
-  const box3 = reviewPhraseLeitner(box2, true, now);
-  assert.equal(box3.leitner_box, 3);
-
-  const resetTo1 = reviewPhraseLeitner(box3, false, now);
-  assert.equal(resetTo1.leitner_box, 1);
-  assert.equal(resetTo1.lapses, 1);
-  assert.equal(resetTo1.last_result, 'wrong');
+  // Soft drop on lapse (Ebbinghaus savings effect): Box 5 phrase drops to ~Box 3, NOT Box 1
+  const box5Phrase = {
+    ...legacyPhrase,
+    leitner_box: 5 as const,
+    stability: 30,
+    reps: 5,
+    last_practiced_at: '2026-11-22T10:00:00.000Z',
+  };
+  const afterMiss = reviewPhraseLeitner(box5Phrase, false, now);
+  assert.ok(
+    (afterMiss.leitner_box ?? 1) >= 2 && (afterMiss.leitner_box ?? 5) <= 4,
+    `Expected soft drop to middle box, got box ${afterMiss.leitner_box}`
+  );
+  assert.equal(afterMiss.lapses, 1);
+  assert.equal(afterMiss.last_result, 'wrong');
+  assert.equal(afterMiss.status, 'active');
 
   const progLearning = {
     ...createInitialProgress(1),
@@ -720,12 +745,23 @@ test('leitner 5-box progression advances on success, resets to box 1 on miss, an
     next_mastered_check_at: '2027-01-20T10:00:00.000Z',
   };
   assert.equal(getProgressLeitnerBox(progMastered), 5);
+  // Graduation requires >= 90d stability (no premature 30d graduation)
+  assert.equal(isProgressGraduated(progMastered), false);
+  assert.equal(
+    isProgressGraduated({
+      ...progMastered,
+      stability: GRADUATION_STABILITY_DAYS,
+      last_review_at: now.toISOString(),
+    }),
+    true
+  );
 
   const summary = summarizeLeitnerBoxes([legacyPhrase], [progLearning, progMastered], now);
   assert.equal(summary.totalCards, 3);
   assert.equal(summary.activePhrasesCount, 1);
   assert.equal(summary.learningWordsCount, 2);
   assert.equal(summary.masteredBoxCount, 1);
+  assert.equal(summary.masteredCheckCount, 1);
   assert.equal(summary.totalDue, 2);
 
   const cards = buildLeitnerCards({
@@ -780,9 +816,8 @@ test('leitner 5-box progression advances on success, resets to box 1 on miss, an
     now,
   });
   assert.equal(cards.length, 3);
-  assert.equal(cards[0].kind, 'phrase');
   assert.equal(cards[0].isDue, true);
-  assert.equal(cards[1].term, 'hello');
+  assert.equal(cards[1].isDue, true);
   assert.equal(cards[2].isDue, false);
 
   // Per-box limits: mastered cards in Box 4/5 must NOT fill Box 1 or block new words
@@ -800,6 +835,220 @@ test('leitner 5-box progression advances on success, resets to box 1 on miss, an
   assert.equal(perBoxSummary.boxes[4].total, 20);
   assert.equal(canAddLeitnerCard(perBoxSummary.boxes[0].total).allowed, true);
   assert.equal(canAddLeitnerCard(30).allowed, false);
+});
+
+test('leitner fixes: duplicate normalization, soft box-1 cap, single source of truth, leech, and overdue fairness', () => {
+  const now = new Date('2026-12-22T10:00:00.000Z');
+  assert.equal(normalizePhraseKey('  Get   Up  '), 'get up');
+  assert.equal(normalizePhraseKey('يادگيري'), normalizePhraseKey('یادگیری'));
+
+  const p1 = createSavedPhrase('Get   Up', 'بیدار شو', null, [10], now, 'en-fa', 'I get up at 7.');
+  assert.ok(findDuplicatePhrase([p1], 'get up', { status: 'active' }));
+  assert.equal(p1.context_note, 'I get up at 7.');
+
+  // Soft Box 1 cap warns when >= 30 but does NOT lock out adding genuinely new phrases
+  const quota = canAddNewPhraseToday([p1], '2026-12-22', 42, 4);
+  assert.equal(quota.allowed, true);
+  assert.equal(quota.box1Warning, true);
+  assert.equal(quota.addedToday, 1);
+
+  // Leech detection
+  assert.equal(isCardLeech(4), false);
+  assert.equal(isCardLeech(5), true);
+
+  // Premature graduation blocked for legacy phrase with graduated_at but < 90d stability
+  assert.equal(
+    isPhraseGraduated({ ...p1, leitner_box: 5, stability: 30, graduated_at: now.toISOString() }),
+    false
+  );
+  assert.equal(
+    isPhraseGraduated({
+      ...p1,
+      reps: 6,
+      stability: GRADUATION_STABILITY_DAYS,
+      last_practiced_at: now.toISOString(),
+    }),
+    true
+  );
+
+  // Synced free review day takes priority over legacy localStorage
+  assert.equal(
+    resolveLastFreeReviewDay(
+      { leitner_free_review_days: { 'en-fa': '2026-12-22' } },
+      'en-fa',
+      '2026-12-20'
+    ),
+    '2026-12-22'
+  );
+
+  // Single source of truth: linked phrase attaches canonical FSRS progress and mirrors updates
+  const linkedProg = {
+    ...createInitialProgress(10),
+    status: 'review' as const,
+    stability: 14,
+    reps: 3,
+    lapses: 5,
+    due_at: '2026-12-10T10:00:00.000Z',
+  };
+  const wordObj: WordRecord = {
+    id: 10,
+    course_id: 'en-fa',
+    word: 'wake',
+    rank_range: '1-500',
+    rank_order: 10,
+    part_of_speech: ['verb'],
+    translation_fa: 'بیدار شدن',
+    explanation_fa: '',
+    is_vulgar: false,
+    content_rating: 'general',
+    cefr: 'A1',
+    cefr_source: 'compact_v4',
+    cefr_confidence: 'exact_word',
+    frequency_band: '1-500',
+    collocations: [],
+    forms: [],
+    tags: [],
+    mnemonic_fa: null,
+    confusables: null,
+    is_active: true,
+  };
+  const linkedCards = buildLeitnerCards({
+    phrases: [p1],
+    progressList: [linkedProg],
+    words: [wordObj],
+    now,
+  });
+  assert.equal(linkedCards.length, 1);
+  assert.equal(linkedCards[0].box, 4);
+  assert.equal(linkedCards[0].isLeech, true);
+  assert.ok(linkedCards[0].progress);
+
+  const mirrored = mirrorProgressToPhrase(p1, linkedProg, 3, now);
+  assert.equal(mirrored.stability, 14);
+  assert.equal(mirrored.leitner_box, 4);
+  assert.equal(mirrored.lapses, 5);
+});
+
+test('leitnerSessionReducer prevents retry double-counting and supports multi-level Undo', () => {
+  const now = new Date('2026-12-22T10:00:00.000Z');
+  const cards = [
+    {
+      key: 'phrase:a',
+      kind: 'phrase' as const,
+      term: 'alpha',
+      translationFa: 'آلفا',
+      box: 1 as const,
+      isDue: true,
+      dueAt: now.toISOString(),
+      stability: 1,
+      lapses: 0,
+      isLeech: false,
+      isMasteredCheck: false,
+    },
+    {
+      key: 'word:2',
+      kind: 'word' as const,
+      term: 'beta',
+      translationFa: 'بتا',
+      box: 2 as const,
+      isDue: true,
+      dueAt: now.toISOString(),
+      stability: 3,
+      lapses: 0,
+      isLeech: false,
+      isMasteredCheck: false,
+    },
+  ];
+
+  let s = leitnerSessionReducer(createInitialLeitnerSessionState(), {
+    type: 'START_SESSION',
+    cards,
+    isFreeReview: false,
+    nowMs: 1000,
+  });
+  assert.equal(s.queue.length, 2);
+
+  // Miss card A -> re-queued at end with isRetryInSession = true
+  s = leitnerSessionReducer(s, { type: 'REVEAL' });
+  s = leitnerSessionReducer(s, { type: 'ADVANCE_AFTER_ANSWER', rating: 1, nowMs: 2000 });
+  assert.equal(s.wrongCount, 1);
+  assert.equal(s.correctCount, 0);
+  assert.equal(s.queue.length, 3);
+  assert.equal(s.queue[2].isRetryInSession, true);
+
+  // Pass card B -> normal first-attempt correct
+  s = leitnerSessionReducer(s, { type: 'ADVANCE_AFTER_ANSWER', rating: 2, nowMs: 3000 });
+  assert.equal(s.correctCount, 1);
+  assert.equal(s.hardCount, 1);
+
+  // Now on retry of card A -> passing does NOT increment correctCount or mutate box
+  const retryCard = getActiveSessionCard(s);
+  assert.equal(retryCard?.key, 'phrase:a');
+  assert.equal(retryCard?.isRetryInSession, true);
+  s = leitnerSessionReducer(s, { type: 'ADVANCE_AFTER_ANSWER', rating: 3, nowMs: 4000 });
+  assert.equal(s.correctCount, 1);
+  assert.equal(s.wrongCount, 1);
+  assert.equal(s.retryClearedCount, 1);
+  assert.equal(s.roundDone, true);
+
+  // Multi-level Undo restores removed cards directly into queue
+  let s2 = leitnerSessionReducer(createInitialLeitnerSessionState(), {
+    type: 'START_SESSION',
+    cards,
+    isFreeReview: false,
+    nowMs: 1000,
+  });
+  s2 = leitnerSessionReducer(s2, { type: 'REMOVE_CURRENT_CARD', nowMs: 1100 });
+  s2 = leitnerSessionReducer(s2, { type: 'REMOVE_CURRENT_CARD', nowMs: 1200 });
+  assert.equal(s2.queue.length, 0);
+  assert.equal(s2.roundDone, true);
+  assert.equal(s2.undoStack.length, 2);
+
+  s2 = leitnerSessionReducer(s2, { type: 'RESTORE_LAST_REMOVED', nowMs: 1300 });
+  assert.equal(s2.roundDone, false);
+  assert.equal(s2.queue.length, 1);
+  assert.equal(getActiveSessionCard(s2)?.key, 'word:2');
+
+  s2 = leitnerSessionReducer(s2, { type: 'RESTORE_LAST_REMOVED', nowMs: 1400 });
+  assert.equal(s2.queue.length, 2);
+  assert.equal(getActiveSessionCard(s2)?.key, 'phrase:a');
+});
+
+test('leitner audit hardening: corrupt legacy phrase fields stay finite and parked words do not resurrect', () => {
+  const now = new Date('2026-12-22T10:00:00.000Z');
+  const corruptPhrase = {
+    ...createSavedPhrase('broken', 'خراب', null, [99], now, 'en-fa'),
+    difficulty: 0,
+    stability: Number.NaN,
+    reps: -2,
+    lapses: Number.NaN,
+    due_at: 'not-a-date',
+    last_practiced_at: 'also-invalid',
+  };
+  const reviewed = reviewPhraseLeitner(corruptPhrase, 3, now);
+  assert.ok(Number.isFinite(reviewed.stability));
+  assert.ok(Number.isFinite(reviewed.difficulty));
+  assert.ok(Number.isFinite(Date.parse(reviewed.due_at!)));
+
+  // Linked word parked more recently than the phrase must NOT reappear in Leitner
+  const parkedProg = {
+    ...createInitialProgress(99),
+    status: 'parked' as const,
+    updated_at: '2026-12-23T10:00:00.000Z',
+  };
+  const staleLinkedPhrase = {
+    ...createSavedPhrase('linked', 'متصل', null, [99], now, 'en-fa'),
+    updated_at: '2026-12-22T10:00:00.000Z',
+  };
+  const resCards = buildLeitnerCards({
+    phrases: [staleLinkedPhrase],
+    progressList: [parkedProg],
+    words: [],
+    now,
+  });
+  assert.equal(resCards.length, 0);
+  const resSum = summarizeLeitnerBoxes([staleLinkedPhrase], [parkedProg], now);
+  assert.equal(resSum.totalCards, 0);
 });
 
 test('buildSessionPlan rotates warmup, grammar drill, and avoids repeating warmup in listening', () => {

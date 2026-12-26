@@ -4,7 +4,14 @@ import { db } from '../data/db';
 import { getHydratedWord, saveProgressAndEvent, saveUserWordNote, updateSettings, upsertSavedPhrase } from '../data/repository';
 import { getLearningDay } from '../domain/dayBoundary';
 import { createInitialProgress, deferWordManual, markMasteredSkip } from '../domain/fsrs';
-import { canAddLeitnerCard, MAX_LEITNER_CARDS } from '../domain/leitner';
+import {
+  DAILY_NEW_PHRASES_LIMIT,
+  MAX_LEITNER_CARDS,
+  canAddNewPhraseToday,
+  findDuplicatePhrase,
+  getPhraseLeitnerBox,
+  getProgressLeitnerBox,
+} from '../domain/leitner';
 import { createSavedPhrase } from '../domain/phraseQueue';
 import { playPronunciation, preloadWordAudio } from '../services/audio';
 import { AccentLocale, HydratedWord, QuietMode, SavedPhrase, UserSettings, WordRecord } from '../types';
@@ -155,6 +162,18 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
 
   const activePhrasesCount = savedPhrases.filter((p) => p.status === 'active').length;
   const effectiveBox1Count = leitnerBox1Count ?? activePhrasesCount;
+  const existingPhrase = displayTitle
+    ? findDuplicatePhrase(savedPhrases, displayTitle, { status: 'active' })
+    : undefined;
+  const isTrackableProgress =
+    hydrated?.progress?.status === 'learning' ||
+    hydrated?.progress?.status === 'review' ||
+    hydrated?.progress?.status === 'mastered_skip';
+  const existingLeitnerBox = isTrackableProgress
+    ? getProgressLeitnerBox(hydrated!.progress!)
+    : existingPhrase
+    ? getPhraseLeitnerBox(existingPhrase)
+    : null;
 
   const handlePlay = async (text: string, loc: AccentLocale = activeAccent) => {
     if (quietMode === 'silent') {
@@ -189,20 +208,22 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
   };
 
   const handleSavePhrase = async () => {
-    const phraseEn = displayTitle.trim();
+    const phraseEn = displayTitle.trim().replace(/\s+/g, ' ');
     if (!phraseEn) return;
-    if (
-      savedPhrases.some(
-        (p) => p.status === 'active' && p.phrase_en.toLowerCase() === phraseEn.toLowerCase()
-      )
-    ) {
+    if (findDuplicatePhrase(savedPhrases, phraseEn, { status: 'active' })) {
       onTriggerToast?.('این عبارت از قبل در صف تو هست.');
       setInlineNotice('این عبارت از قبل در صف تو هست.');
       return;
     }
-    const check = canAddLeitnerCard(effectiveBox1Count);
-    if (!check.allowed) {
-      const msg = `ظرفیت جعبهٔ ۱ (هر روز) پر است (حداکثر ${toFaDigits(MAX_LEITNER_CARDS)} کارت)؛ چند کارت را مرور کن تا به جعبه‌های بعدی بروند.`;
+    const todayLearningDay = getLearningDay(new Date(), settings.day_boundary_hour);
+    const quota = canAddNewPhraseToday(
+      savedPhrases,
+      todayLearningDay,
+      effectiveBox1Count,
+      settings.day_boundary_hour
+    );
+    if (!quota.allowed) {
+      const msg = `سهمیهٔ افزودن امروز (${toFaDigits(DAILY_NEW_PHRASES_LIMIT)} کارت جدید) پر شده است؛ فردا دوباره اضافه کن.`;
       onTriggerToast?.(msg);
       setInlineNotice(msg);
       return;
@@ -220,7 +241,9 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
     );
     await upsertSavedPhrase(created);
     onUpdated();
-    const okMsg = `«${phraseEn}» به جعبهٔ ۱ لایتنر اضافه شد (${toFaDigits(effectiveBox1Count + 1)}/${toFaDigits(MAX_LEITNER_CARDS)})`;
+    const okMsg = quota.box1Warning
+      ? `«${phraseEn}» اضافه شد (جعبهٔ ۱ شلوغ است: ${toFaDigits(effectiveBox1Count + 1)}/${toFaDigits(MAX_LEITNER_CARDS)})`
+      : `«${phraseEn}» به جعبهٔ ۱ لایتنر اضافه شد (${toFaDigits(effectiveBox1Count + 1)}/${toFaDigits(MAX_LEITNER_CARDS)})`;
     onTriggerToast?.(okMsg);
     setInlineNotice(okMsg);
   };
@@ -522,16 +545,23 @@ export const WordDetailSheet: React.FC<WordDetailSheetProps> = ({
 
             {/* Quick Actions */}
             <div className="space-y-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleSavePhrase()}
-                className="joy-shimmer-btn relative overflow-hidden w-full py-3.5 rounded-2xl bg-gradient-to-l from-violet-600 to-fuchsia-500 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-[0_10px_24px_rgba(168,85,247,0.35)] active:scale-[0.98] transition"
-              >
-                <Bookmark className="w-4 h-4" />
-                <span>
-                  افزودن به جعبهٔ ۱ لایتنر ({toFaDigits(effectiveBox1Count)}/{toFaDigits(MAX_LEITNER_CARDS)})
-                </span>
-              </button>
+              {existingLeitnerBox !== null ? (
+                <div className="w-full py-3 px-4 rounded-2xl bg-violet-500/12 text-violet-700 border border-violet-500/20 dark:bg-violet-500/20 dark:text-violet-200 dark:border-violet-400/30 text-xs font-extrabold flex items-center justify-center gap-2">
+                  <Bookmark className="w-4 h-4 fill-current" />
+                  <span>در جعبهٔ {toFaDigits(existingLeitnerBox)} لایتنر</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleSavePhrase()}
+                  className="joy-shimmer-btn relative overflow-hidden w-full py-3.5 rounded-2xl bg-gradient-to-l from-violet-600 to-fuchsia-500 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-[0_10px_24px_rgba(168,85,247,0.35)] active:scale-[0.98] transition"
+                >
+                  <Bookmark className="w-4 h-4" />
+                  <span>
+                    افزودن به جعبهٔ ۱ لایتنر ({toFaDigits(effectiveBox1Count)}/{toFaDigits(MAX_LEITNER_CARDS)})
+                  </span>
+                </button>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <button

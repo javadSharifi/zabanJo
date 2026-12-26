@@ -14,6 +14,60 @@ export const CF_AUTH_USER_KEY = 'zabanjo_cf_user_v1';
 export const CF_LAST_SYNCED_KEY = 'zabanjo_cf_last_synced_v1';
 export const CF_API_URL_KEY = 'zabanjo_cf_api_url_v1';
 
+// Short optimistic Undo window lock prevents pushing an append-only review_event
+// to the server while the Undo toast is still active. Always auto-releases within MAX_UNDO_LOCK_MS.
+const MAX_UNDO_LOCK_MS = 5500;
+let undoSyncLockUntilMs = 0;
+let undoSyncLockTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function beginUndoSyncLock(durationMs = 5000): void {
+  const clamped = Math.min(MAX_UNDO_LOCK_MS, Math.max(0, durationMs));
+  const until = Date.now() + clamped;
+  if (until > undoSyncLockUntilMs) {
+    undoSyncLockUntilMs = until;
+  }
+  if (undoSyncLockTimer !== null) {
+    clearTimeout(undoSyncLockTimer);
+  }
+  const handle = setTimeout(() => {
+    undoSyncLockUntilMs = 0;
+    undoSyncLockTimer = null;
+  }, Math.max(0, undoSyncLockUntilMs - Date.now()));
+  if (typeof handle === 'object' && handle !== null && 'unref' in handle && typeof handle.unref === 'function') {
+    handle.unref();
+  }
+  undoSyncLockTimer = handle;
+}
+
+export function clearUndoSyncLock(): void {
+  undoSyncLockUntilMs = 0;
+  if (undoSyncLockTimer !== null) {
+    clearTimeout(undoSyncLockTimer);
+    undoSyncLockTimer = null;
+  }
+}
+
+export function isUndoSyncLocked(nowMs = Date.now()): boolean {
+  return nowMs < undoSyncLockUntilMs;
+}
+
+export async function waitForUndoSyncLock(): Promise<void> {
+  const remaining = Math.min(MAX_UNDO_LOCK_MS, undoSyncLockUntilMs - Date.now());
+  if (remaining <= 0) {
+    clearUndoSyncLock();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const h = setTimeout(() => {
+      clearUndoSyncLock();
+      resolve();
+    }, remaining);
+    if (typeof h === 'object' && h !== null && 'unref' in h && typeof h.unref === 'function') {
+      h.unref();
+    }
+  });
+}
+
 export interface CloudUser {
   id: string;
   email: string;
@@ -221,10 +275,19 @@ async function mergeSnapshotIntoDb(snapshot: CloudSyncSnapshot): Promise<{
           const remoteTs = toMs(remote.updated_at ?? remote.last_sync_at);
           const localTs = toMs(local.updated_at ?? local.last_sync_at);
           const useRemote = remoteTs >= localTs && (remoteTs > 0 || localTs === 0);
+          const mergedFreeReviewDays: Record<string, string> = {
+            ...(local.leitner_free_review_days ?? {}),
+          };
+          for (const [courseId, day] of Object.entries(remote.leitner_free_review_days ?? {})) {
+            if (!mergedFreeReviewDays[courseId] || day > mergedFreeReviewDays[courseId]) {
+              mergedFreeReviewDays[courseId] = day;
+            }
+          }
           await db.user_settings.put({
             ...(useRemote ? { ...local, ...remote } : local),
             id: 'default',
             active_days: mergedDays,
+            leitner_free_review_days: mergedFreeReviewDays,
             return_days_count: Math.max(local.return_days_count || 0, remote.return_days_count || 0),
             last_sync_at: snapshot.synced_at,
           });
@@ -268,8 +331,8 @@ async function mergeSnapshotIntoDb(snapshot: CloudSyncSnapshot): Promise<{
         const toPut: SavedPhrase[] = [];
         for (const r of remotePhrases) {
           const l = localMap.get(r.id);
-          const rTs = toMs(r.last_practiced_at ?? r.created_at);
-          const lTs = l ? toMs(l.last_practiced_at ?? l.created_at) : 0;
+          const rTs = toMs(r.updated_at ?? r.last_practiced_at ?? r.created_at);
+          const lTs = l ? toMs(l.updated_at ?? l.last_practiced_at ?? l.created_at) : 0;
           if (!l || rTs >= lTs) {
             toPut.push(r);
           }
@@ -313,6 +376,8 @@ export async function syncWithCloudflare(options?: {
   notesCount: number;
   eventsCount: number;
 }> {
+  await waitForUndoSyncLock();
+
   if (options?.pullFirst) {
     const remoteFirst = await apiRequest<CloudSyncSnapshot>('/api/sync', {
       method: 'GET',

@@ -26,6 +26,8 @@ export function createInitialProgress(wordId: number, courseId = 'en-fa'): UserW
     treatment_type: null,
     mastered_skip_at: null,
     next_mastered_check_at: null,
+    parked_at: null,
+    last_stubborn_shown_at: null,
     updated_at: nowIso,
   };
 }
@@ -135,7 +137,70 @@ export function scheduleFsrs(
     consecutive_failures: consecutiveFailures,
     last_review_at: now.toISOString(),
     due_at: status === 'parked' ? null : balancedDue.toISOString(),
+    parked_at: status === 'parked' ? progress.parked_at ?? now.toISOString() : null,
     schedule_source: 'fsrs',
+    recognition_score,
+    production_score,
+    listening_score,
+    weakest_skill: pickWeakestSkill(recognition_score, production_score, listening_score),
+    updated_at: now.toISOString(),
+  };
+}
+
+/**
+ * Marks a newly seen word as introduced without running FSRS or inflating stability.
+ * Schedules a gentle tomorrow due date balanced off rest days.
+ */
+export function markWordIntroduced(
+  progress: UserWordProgress,
+  now: Date,
+  restDays: number[],
+  boundaryHour = 4
+): UserWordProgress {
+  if (progress.status !== 'new') {
+    return { ...progress, updated_at: now.toISOString() };
+  }
+  const tomorrow = balanceOffRestDay(
+    new Date(now.getTime() + 86400000),
+    restDays,
+    boundaryHour,
+    1,
+    progress.word_id
+  );
+  return {
+    ...progress,
+    status: 'learning',
+    due_at: tomorrow.toISOString(),
+    schedule_source: 'fsrs',
+    updated_at: now.toISOString(),
+  };
+}
+
+/**
+ * Updates only the skill breakdown score (used when a word already received an
+ * FSRS commit earlier in the same session so stability is never double-inflated).
+ */
+export function updateSkillOnly(
+  progress: UserWordProgress,
+  skill: SkillType,
+  isCorrect: boolean,
+  now: Date
+): UserWordProgress {
+  const delta = isCorrect ? 10 : -10;
+  const recognition_score =
+    skill === 'recognition'
+      ? clamp(progress.recognition_score + delta, 0, 100)
+      : progress.recognition_score;
+  const production_score =
+    skill === 'production'
+      ? clamp(progress.production_score + delta, 0, 100)
+      : progress.production_score;
+  const listening_score =
+    skill === 'listening'
+      ? clamp(progress.listening_score + delta, 0, 100)
+      : progress.listening_score;
+  return {
+    ...progress,
     recognition_score,
     production_score,
     listening_score,

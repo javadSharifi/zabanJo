@@ -191,6 +191,8 @@ export interface UserWordProgress {
   treatment_type: StubbornTreatmentType | null;
   mastered_skip_at: string | null;
   next_mastered_check_at: string | null;
+  parked_at?: string | null;
+  last_stubborn_shown_at?: string | null;
   updated_at: string;
 }
 
@@ -210,6 +212,8 @@ export interface ReviewEvent {
   is_correct: boolean;
   response_ms: number;
   event_type: 'review' | 'soft_reschedule' | 'manual_defer' | 'mastered_skip' | 'parked_treatment' | 'mastered_check';
+  skipped_fsrs?: boolean;
+  effective_kind?: SessionExerciseKind;
   learning_day: string;
   created_at: string;
   synced: boolean;
@@ -220,6 +224,7 @@ export interface SavedPhrase {
   course_id: string;
   phrase_en: string;
   translation_fa: string;
+  context_note?: string | null;
   source_story_id: string | null;
   word_ids: number[];
   status: 'active' | 'archived';
@@ -230,6 +235,12 @@ export interface SavedPhrase {
   reps?: number;
   lapses?: number;
   last_result?: 'correct' | 'wrong' | null;
+  graduated_at?: string | null;
+  stability?: number;
+  difficulty?: number;
+  consecutive_failures?: number;
+  schedule_source?: 'fsrs' | 'leitner';
+  updated_at?: string;
 }
 
 export interface SeasonRecord {
@@ -326,6 +337,7 @@ export interface SessionItemRecord {
   session_id: string;
   order: number;
   kind: SessionExerciseKind;
+  base_kind?: SessionExerciseKind;
   word_id: number | null;
   grammar_id: string | null;
   skill: SkillType;
@@ -350,6 +362,7 @@ export interface SessionRecord {
   started_at: string;
   paused_at: string | null;
   ended_at: string | null;
+  last_activity_at?: string | null;
   elapsed_active_ms: number;
   time_budget_sec: number;
   current_index: number;
@@ -359,6 +372,8 @@ export interface SessionRecord {
   answered_count: number;
   produced_count: number;
   new_words_learned: number;
+  fsrs_committed_word_ids?: number[];
+  fsrs_failed_word_ids?: number[];
   capability_summary_fa: string | null;
   items: SessionItemRecord[];
 }
@@ -416,8 +431,10 @@ export interface UserSettings {
   updated_at?: string;
   last_active_learning_day: string | null;
   last_soft_reschedule_day: string | null;
+  sessions_since_soft_reschedule?: number;
   return_days_count: number;
   active_days: string[];
+  leitner_free_review_days?: Record<string, string>;
 }
 
 export interface HydratedWord {

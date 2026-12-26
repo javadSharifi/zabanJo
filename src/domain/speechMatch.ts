@@ -38,8 +38,8 @@ export interface SpokenEvalResult {
 
 /**
  * Evaluates a speech-recognition transcript against a target word + example sentence.
- * Treats the attempt as correct if the target word (or an accepted form) was clearly
- * recognized OR if the spoken tokens closely overlap the example sentence.
+ * Requires the target word (or an accepted form) to be recognized so minimal pairs
+ * and skipping the target word in an otherwise matching sentence do NOT pass.
  */
 export function evaluateSpokenAttempt(
   transcript: string,
@@ -67,7 +67,9 @@ export function evaluateSpokenAttempt(
     for (const tok of spokenTokens) {
       const sim = wordSimilarity(tok, cand);
       if (sim > bestWordSim) bestWordSim = sim;
-      if (cand.length >= 4 && sim >= 0.78) {
+      // Only allow fuzzy edit matching for long words (>= 7 chars, >= 0.85 similarity)
+      // to prevent minimal pairs like sheep/sleep or price/prize from passing.
+      if (cand.length >= 7 && sim >= 0.85) {
         wordFound = true;
       }
     }
@@ -82,6 +84,6 @@ export function evaluateSpokenAttempt(
   }
 
   const similarity = Number(Math.max(bestWordSim, overlapRatio).toFixed(2));
-  const matched = wordFound || overlapRatio >= 0.6;
+  const matched = wordFound;
   return { matched, wordFound, similarity };
 }

@@ -9,17 +9,22 @@ import {
   UserWordProgress,
   WordRecord,
 } from '../types';
-import { getLearningDay } from './dayBoundary';
 import { LoadBudgetPlan } from './loadGovernor';
 
 export const SESSION_RESUME_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const STUBBORN_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
 
-export function isSessionResumable(session: SessionRecord | null | undefined, now: Date, boundaryHour = 4): boolean {
+export function isSessionResumable(
+  session: SessionRecord | null | undefined,
+  now: Date,
+  _boundaryHour = 4
+): boolean {
   if (!session) return false;
   if (session.status !== 'paused_resumable' && session.status !== 'active') return false;
-  const currentDay = getLearningDay(now, boundaryHour);
-  if (session.learning_day !== currentDay) return false;
-  const reference = session.paused_at ? new Date(session.paused_at).getTime() : new Date(session.started_at).getTime();
+  // Pure rolling 2-hour window so pausing at 03:50 AM and returning at 04:05 AM still resumes
+  const referenceIso = session.last_activity_at ?? session.paused_at ?? session.started_at;
+  const reference = new Date(referenceIso).getTime();
+  if (!Number.isFinite(reference)) return false;
   return now.getTime() - reference <= SESSION_RESUME_WINDOW_MS;
 }
 
@@ -28,18 +33,80 @@ export function shouldContinueAddingNewWord(remainingSec: number): boolean {
   return remainingSec >= 90;
 }
 
+/**
+ * Pure non-destructive mapping from a card's immutable base_kind to the active audio mode.
+ * Returning to 'normal' always restores the original exercise kind.
+ */
+export function resolveExerciseForMode(
+  baseKind: SessionExerciseKind,
+  quietMode: QuietMode
+): SessionExerciseKind {
+  if (quietMode === 'normal') return baseKind;
+  if (baseKind === 'speaking') return 'sentence_order';
+  if (baseKind === 'shadowing') {
+    return quietMode === 'silent' ? 'quiet_syllable_ipa' : 'sentence_order';
+  }
+  if (baseKind === 'listening_discriminate' && quietMode === 'silent') {
+    return 'cloze';
+  }
+  return baseKind;
+}
+
+export function resolveSkillForMode(
+  baseSkill: SkillType,
+  effectiveKind: SessionExerciseKind,
+  quietMode: QuietMode
+): SkillType {
+  if (
+    (quietMode === 'silent' || effectiveKind === 'cloze') &&
+    baseSkill === 'listening'
+  ) {
+    return 'recognition';
+  }
+  return baseSkill;
+}
+
 export function transformExerciseForQuietMode(
   kind: SessionExerciseKind,
   quietMode: QuietMode
 ): SessionExerciseKind {
-  if (quietMode === 'normal') return kind;
-  if (kind === 'shadowing') {
-    return quietMode === 'silent' ? 'quiet_syllable_ipa' : 'sentence_order';
+  return resolveExerciseForMode(kind, quietMode);
+}
+
+/**
+ * Removes all remaining queued cards strictly after `fromIndex` belonging to `wordId`.
+ * Shared across mastered_skip, manual defer, and park actions.
+ */
+export function pruneRemainingItemsForWord(
+  items: SessionItemRecord[],
+  fromIndex: number,
+  wordId: number | null | undefined
+): SessionItemRecord[] {
+  if (!wordId) return items;
+  return items.filter((it, idx) => idx <= fromIndex || it.word_id !== wordId);
+}
+
+/**
+ * Removes all remaining unintroduced `new_word_intro` cards starting at `fromIndex`
+ * AND any dependent `spelling`/`speaking` cards for those exact unintroduced word IDs,
+ * while preserving consolidation exercises for words already introduced earlier.
+ */
+export function skipUnintroducedNewWords(
+  items: SessionItemRecord[],
+  fromIndex: number
+): SessionItemRecord[] {
+  const skippedWordIds = new Set<number>();
+  for (let i = fromIndex; i < items.length; i++) {
+    const it = items[i];
+    if (it.kind === 'new_word_intro' && it.word_id !== null) {
+      skippedWordIds.add(it.word_id);
+    }
   }
-  if (kind === 'listening_discriminate' && quietMode === 'silent') {
-    return 'quiet_syllable_ipa';
-  }
-  return kind;
+  if (skippedWordIds.size === 0) return items;
+  return [
+    ...items.slice(0, fromIndex),
+    ...items.slice(fromIndex).filter((it) => it.word_id === null || !skippedWordIds.has(it.word_id)),
+  ];
 }
 
 export function chooseExerciseKindForReview(
@@ -93,6 +160,7 @@ export function buildSessionPlan(params: {
   grammarPoints: GrammarPointRecord[];
   now: Date;
   showVulgar: boolean;
+  isConsolidationWeek?: boolean;
   rotationSeed?: number;
 }): SessionRecord {
   const {
@@ -126,10 +194,11 @@ export function buildSessionPlan(params: {
       id: `${sessionId}_item_${items.length + 1}`,
       session_id: sessionId,
       order: items.length,
-      kind,
+      kind: resolveExerciseForMode(kind, quietMode),
+      base_kind: kind,
       word_id: wordId,
       grammar_id: grammarId,
-      skill,
+      skill: resolveSkillForMode(skill, resolveExerciseForMode(kind, quietMode), quietMode),
       prompt_fa: promptFa,
       completed: false,
       is_correct: null,
@@ -201,11 +270,24 @@ export function buildSessionPlan(params: {
     pushItem(chosen.kind, w.id, null, chosen.skill, 'مرور فعال کلمه');
   });
 
-  // 3. Stubborn parked word treatment (max 1 per session)
-  const parkedWord = eligibleWords.find((w) => {
-    if (usedWordIds.has(w.id)) return false;
-    return progressMap.get(w.id)?.status === 'parked';
-  });
+  // 3. Stubborn parked word treatment (max 1 per session, oldest first with 3-day cooldown to prevent starvation)
+  const parkedCandidates = eligibleWords
+    .filter((w) => {
+      if (usedWordIds.has(w.id)) return false;
+      const p = progressMap.get(w.id);
+      if (!p || p.status !== 'parked') return false;
+      if (!p.last_stubborn_shown_at) return true;
+      const lastShownMs = Date.parse(p.last_stubborn_shown_at);
+      return !Number.isFinite(lastShownMs) || nowMs - lastShownMs >= STUBBORN_COOLDOWN_MS;
+    })
+    .sort((a, b) => {
+      const pa = progressMap.get(a.id);
+      const pb = progressMap.get(b.id);
+      const ta = Date.parse(pa?.last_stubborn_shown_at ?? pa?.parked_at ?? '') || 0;
+      const tb = Date.parse(pb?.last_stubborn_shown_at ?? pb?.parked_at ?? '') || 0;
+      return ta - tb;
+    });
+  const parkedWord = parkedCandidates[0];
   if (parkedWord && energy !== 'tired') {
     usedWordIds.add(parkedWord.id);
     pushItem('stubborn_treatment', parkedWord.id, null, 'production', 'تمرین کلمهٔ سخت با ساخت جملهٔ شخصی');
@@ -246,19 +328,53 @@ export function buildSessionPlan(params: {
     });
   }
 
-  // 6. Spelling practice for words learned/reviewed in this session (meaning -> type word)
+  // 5b. Extra reinforcement review when energetic mode has no due words
+  if (energy === 'energetic' && dueWords.length === 0) {
+    const reinforcementPool = eligibleWords
+      .filter((w) => {
+        if (usedWordIds.has(w.id)) return false;
+        const p = progressMap.get(w.id);
+        return Boolean(p && (p.status === 'review' || p.status === 'learning'));
+      })
+      .sort((a, b) => {
+        const pa = progressMap.get(a.id);
+        const pb = progressMap.get(b.id);
+        const la = pa?.last_review_at ? new Date(pa.last_review_at).getTime() : 0;
+        const lb = pb?.last_review_at ? new Date(pb.last_review_at).getTime() : 0;
+        return la - lb;
+      })
+      .slice(0, 6);
+
+    reinforcementPool.forEach((w, idx) => {
+      usedWordIds.add(w.id);
+      const kind: SessionExerciseKind = idx % 2 === 0 ? 'recognition' : 'cloze';
+      pushItem(kind, w.id, null, kind === 'cloze' ? 'production' : 'recognition', 'مرور تثبیتی اضافه');
+    });
+  }
+
+  // 6. Active recall consolidation (cloze / sentence_order) for normal & energetic sessions
+  if (energy !== 'tired') {
+    const consolidationPool = addedNewWords.length > 0 ? addedNewWords : dueWords;
+    const maxConsolidation = energy === 'energetic' ? 7 : 3;
+    consolidationPool.slice(0, maxConsolidation).forEach((w, idx) => {
+      const kind: SessionExerciseKind = idx % 2 === 0 ? 'cloze' : 'sentence_order';
+      pushItem(kind, w.id, null, 'production', 'تمرین تثبیت فعال');
+    });
+  }
+
+  // 7. Spelling practice for words learned/reviewed in this session (meaning -> type word)
   if (energy !== 'tired') {
     const spellingPool = addedNewWords.length > 0 ? addedNewWords : dueWords;
-    const maxSpelling = energy === 'energetic' ? 3 : 2;
+    const maxSpelling = energy === 'energetic' ? 6 : 3;
     spellingPool.slice(0, maxSpelling).forEach((w) => {
       pushItem('spelling', w.id, null, 'production', 'تمرین املای کلمه');
     });
   }
 
-  // 7. Live microphone speaking practice (skipped in silent mode or tired energy)
+  // 8. Live microphone speaking practice (skipped in silent mode or tired energy)
   if (energy !== 'tired' && quietMode !== 'silent') {
     const speakingPool = addedNewWords.length > 0 ? addedNewWords : dueWords;
-    const maxSpeaking = energy === 'energetic' ? 2 : 1;
+    const maxSpeaking = energy === 'energetic' ? 4 : 2;
     speakingPool.slice(0, maxSpeaking).forEach((w) => {
       pushItem('speaking', w.id, null, 'production', 'تلفظ و خواندن با میکروفون');
     });
@@ -278,15 +394,18 @@ export function buildSessionPlan(params: {
     started_at: now.toISOString(),
     paused_at: null,
     ended_at: null,
+    last_activity_at: now.toISOString(),
     elapsed_active_ms: 0,
     time_budget_sec: plan.timeBudgetSec,
     current_index: 0,
     is_return_session: plan.isReturnSession,
-    is_consolidation_week: plan.isReturnSession ? false : false,
+    is_consolidation_week: Boolean(params.isConsolidationWeek),
     correct_count: 0,
     answered_count: 0,
     produced_count: 0,
     new_words_learned: 0,
+    fsrs_committed_word_ids: [],
+    fsrs_failed_word_ids: [],
     capability_summary_fa: null,
     items,
   };

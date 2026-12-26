@@ -1,21 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
-  Clock,
   Eye,
   EyeOff,
   Headphones,
   Mic,
   MicOff,
   Pause,
-  RotateCcw,
-  Shield,
   Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { ProgressMirrorSheet } from '../../components/JoySheets';
+import { ProgressMirrorSheet } from './ProgressMirrorSheet';
+import { SessionTimer } from './SessionTimer';
+import {
+  captureUndoSnapshot,
+  buildUndoTimestampIso,
+  dailySessionReducer,
+} from './sessionReducer';
+import { useSessionKeyboardShortcuts } from './useSessionKeyboardShortcuts';
 import {
   AudioModePill,
   AudioWaveBars,
@@ -24,24 +28,23 @@ import {
 } from '../../components/JoyVisuals';
 import { LookupTermRequest } from '../../components/WordDetailSheet';
 import { YarnVideoButton } from '../../components/YarnVideoButton';
-import { diffLearningDays, getLearningDay } from '../../domain/dayBoundary';
+import { getLearningDay } from '../../domain/dayBoundary';
 import {
   createInitialProgress,
   deferWordManual,
   markMasteredSkip,
+  markWordIntroduced,
   resolveMasteredCheck,
   scheduleFsrs,
+  updateSkillOnly,
 } from '../../domain/fsrs';
-import {
-  shouldContinueAddingNewWord,
-  transformExerciseForQuietMode,
-} from '../../domain/sessionPlanner';
 import { resolveCourseLangTag } from '../../domain/courses';
 import { evaluateSpokenAttempt } from '../../domain/speechMatch';
 import { requestMicrophonePermission } from '../../services/permissions';
+import { beginUndoSyncLock, clearUndoSyncLock } from '../../services/cloudflareSync';
 import {
+  commitCardStepAtomic,
   recordSessionCompletion,
-  saveProgressAndEvent,
   saveSessionAtomic,
   saveUserWordNote,
   updateSettings,
@@ -59,6 +62,7 @@ import {
   GrammarPointRecord,
   HydratedWord,
   QuietMode,
+  ReviewEvent,
   SessionExerciseKind,
   SessionItemRecord,
   SessionRecord,
@@ -131,11 +135,14 @@ function buildClozeParts(sentence: string, targetWord: string): {
   };
 }
 
+const MIC_TIMEOUT_MS = 4500;
+const MAX_MIC_ATTEMPTS = 2;
+
 export const SessionView: React.FC<SessionViewProps> = ({
   initialSession,
   settings,
   words,
-  grammarPoints,
+  grammarPoints: _grammarPoints,
   knownWordsSet,
   soundEffects,
   seasonTitle,
@@ -150,11 +157,17 @@ export const SessionView: React.FC<SessionViewProps> = ({
   onExitSession,
 }) => {
   const [session, setSession] = useState<SessionRecord>(initialSession);
+  const sessionRef = useRef<SessionRecord>(initialSession);
+  sessionRef.current = session;
   const [hydrated, setHydrated] = useState<HydratedWord | null>(null);
   const [confusableWord, setConfusableWord] = useState<WordRecord | null>(null);
   const [activeAccent, setActiveAccent] = useState<AccentLocale>(settings.accent);
-  const [remainingSec, setRemainingSec] = useState<number>(() =>
-    Math.max(0, initialSession.time_budget_sec - Math.floor(initialSession.elapsed_active_ms / 1000))
+  const elapsedMsRef = useRef<number>(initialSession.elapsed_active_ms);
+  const remainingSecRef = useRef<number>(
+    Math.max(
+      0,
+      Math.ceil((initialSession.time_budget_sec * 1000 - initialSession.elapsed_active_ms) / 1000)
+    )
   );
   const [combo, setCombo] = useState(0);
   const [cardAnswered, setCardAnswered] = useState(false);
@@ -167,37 +180,36 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [availableTokens, setAvailableTokens] = useState<string[]>([]);
   const [personalNoteSentence, setPersonalNoteSentence] = useState('');
   const [personalNoteKeyword, setPersonalNoteKeyword] = useState('');
-  const [missionSelfDraft, setMissionSelfDraft] = useState('');
   const [showDeferMenu, setShowDeferMenu] = useState(false);
   const [showStubbornModal, setShowStubbornModal] = useState(false);
   const [audioFallbackNote, setAudioFallbackNote] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [shadowDone, setShadowDone] = useState(false);
   const [ipaChoiceIdx, setIpaChoiceIdx] = useState<number | null>(null);
   const [isListeningMic, setIsListeningMic] = useState(false);
   const [micTranscript, setMicTranscript] = useState('');
   const [micError, setMicError] = useState<string | null>(null);
+  const [micAttempts, setMicAttempts] = useState(0);
+  const [micTimedOut, setMicTimedOut] = useState(false);
   const recognitionRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
+  const micTimeoutRef = useRef<number | null>(null);
   const lastAutoPlayedItemRef = useRef<string | null>(null);
   const [showSummary, setShowSummary] = useState(
     initialSession.status === 'completed' || initialSession.status === 'partial_completed'
   );
   const [itemStartTime, setItemStartTime] = useState<number>(Date.now());
 
+  const clearMicTimeout = () => {
+    if (micTimeoutRef.current !== null) {
+      window.clearTimeout(micTimeoutRef.current);
+      micTimeoutRef.current = null;
+    }
+  };
+
   useEffect(() => {
     setActiveAccent(settings.accent);
   }, [settings.accent]);
 
   const currentItem: SessionItemRecord | undefined = session.items[session.current_index];
-
-  // Active countdown timer (does NOT count paused time)
-  useEffect(() => {
-    if (showSummary) return;
-    const timer = window.setInterval(() => {
-      setRemainingSec((prev) => Math.max(0, prev - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [showSummary]);
 
   // Load hydrated word & reset card state when item changes
   useEffect(() => {
@@ -211,12 +223,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
     setShowDeferMenu(false);
     setShowStubbornModal(false);
     setAudioFallbackNote(null);
-    setMissionSelfDraft('');
-    setShadowDone(false);
     setIpaChoiceIdx(null);
     setMicTranscript('');
     setMicError(null);
+    setMicAttempts(0);
+    setMicTimedOut(false);
     setIsListeningMic(false);
+    clearMicTimeout();
     if (recognitionRef.current) {
       try {
         recognitionRef.current.abort();
@@ -290,11 +303,6 @@ export const SessionView: React.FC<SessionViewProps> = ({
     return [hydrated.word, ...picked].sort((a, b) => a.word.localeCompare(b.word));
   }, [hydrated, words, settings.show_vulgar, currentItem?.kind, currentItem?.id]);
 
-  const activeGrammar = useMemo(() => {
-    if (!currentItem?.grammar_id) return null;
-    return grammarPoints.find((g) => g.id === currentItem.grammar_id) ?? grammarPoints[0] ?? null;
-  }, [currentItem?.grammar_id, grammarPoints]);
-
   const playChime = (type: 'step' | 'miss' | 'complete' | 'upgrade', comboCount = combo) => {
     if (!soundEffects) return;
     playRewardChime(type, comboCount, session.quiet_mode);
@@ -319,6 +327,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   }, [currentItem?.id, currentItem?.word_id, hydrated?.word.id, showSummary, session.quiet_mode]);
 
   const stopMicRecognition = () => {
+    clearMicTimeout();
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -332,6 +341,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   useEffect(() => {
     return () => {
+      clearMicTimeout();
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort();
@@ -353,6 +363,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
         lang: string;
         interimResults: boolean;
         maxAlternatives: number;
+        onspeechstart: (() => void) | null;
         onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
@@ -364,6 +375,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
         lang: string;
         interimResults: boolean;
         maxAlternatives: number;
+        onspeechstart: (() => void) | null;
         onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
@@ -374,11 +386,13 @@ export const SessionView: React.FC<SessionViewProps> = ({
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) {
-      setMicError('این مرورگر از تشخیص گفتار پشتیبانی نمی‌کند؛ می‌توانی بلند تکرار کنی و ادامه دهی.');
+      setMicTimedOut(true);
+      setMicError('این مرورگر از تشخیص گفتار پشتیبانی نمی‌کند؛ می‌توانی بلند تکرار کنی و دستی ادامه دهی.');
       return;
     }
 
     setMicError(null);
+    setMicTimedOut(false);
     setMicTranscript('');
     // Stop any playing pronunciation before requesting/opening the microphone
     stopActivePlayback();
@@ -389,10 +403,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
       return;
     }
     if (perm === 'no_device') {
+      setMicTimedOut(true);
       setMicError('میکروفونی روی دستگاه پیدا نشد؛ می‌توانی بلند بخوانی و دستی ادامه دهی.');
       return;
     }
     if (perm === 'unsupported') {
+      setMicTimedOut(true);
       setMicError('در این مرورگر امکان دسترسی به میکروفون وجود ندارد (برای تست نیاز به HTTPS یا localhost است).');
       return;
     }
@@ -403,7 +419,31 @@ export const SessionView: React.FC<SessionViewProps> = ({
     rec.maxAlternatives = 3;
     recognitionRef.current = rec;
 
+    const armTimeout = () => {
+      clearMicTimeout();
+      micTimeoutRef.current = window.setTimeout(() => {
+        micTimeoutRef.current = null;
+        if (recognitionRef.current === rec) {
+          try {
+            rec.abort();
+          } catch {
+            // ignore
+          }
+          recognitionRef.current = null;
+          setIsListeningMic(false);
+          setMicTimedOut(true);
+          setMicError('پاسخی از سرویس تشخیص گفتار نرسید؛ می‌توانی بلند بخوانی و دستی ادامه دهی.');
+        }
+      }, MIC_TIMEOUT_MS);
+    };
+
+    rec.onspeechstart = () => {
+      // User started speaking; extend timeout while audio is captured
+      clearMicTimeout();
+    };
+
     rec.onresult = (ev) => {
+      clearMicTimeout();
       const firstGroup = ev.results?.[0];
       let bestTranscript = '';
       let bestEval = { matched: false, wordFound: false, similarity: 0 };
@@ -427,49 +467,69 @@ export const SessionView: React.FC<SessionViewProps> = ({
       setIsListeningMic(false);
       recognitionRef.current = null;
 
-      setCardAnswered(true);
-      setCardResult({
-        correct: bestEval.matched,
-        message: bestEval.matched
-          ? `آفرین! تلفظ «${targetWord.word}» درست تشخیص داده شد.`
-          : `نزدیک بود! دوباره بشنو و روی «${targetWord.word}» تمرکز کن.`,
-      });
       if (bestEval.matched) {
+        setCardAnswered(true);
+        setCardResult({
+          correct: true,
+          message: `آفرین! تلفظ «${targetWord.word}» درست تشخیص داده شد.`,
+        });
         playChime('step', combo);
         setCombo((c) => c + 1);
+      } else if (micAttempts + 1 < MAX_MIC_ATTEMPTS) {
+        // Allow a second try before recording a lapse (friendlier for non-native accents)
+        setMicAttempts((a) => a + 1);
+        setMicError(
+          `کلمهٔ «${targetWord.word}» دقیق تشخیص داده نشد — یک بار دیگر امتحان کن.`
+        );
+        playChime('miss', 0);
       } else {
+        setMicAttempts((a) => a + 1);
+        setCardAnswered(true);
+        setCardResult({
+          correct: false,
+          message: `نزدیک بود! دوباره بشنو و روی «${targetWord.word}» تمرکز کن.`,
+        });
         playChime('miss', 0);
         setCombo(0);
       }
     };
 
     rec.onerror = (ev) => {
+      clearMicTimeout();
       setIsListeningMic(false);
       recognitionRef.current = null;
       if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        setMicTimedOut(true);
         setMicError('دسترسی به میکروفون داده نشد. از تنظیمات مرورگر اجازه بده یا دستی ادامه بده.');
       } else if (ev.error === 'audio-capture') {
+        setMicTimedOut(true);
         setMicError('میکروفون در دسترس نیست یا برنامهٔ دیگری آن را اشغال کرده است.');
       } else if (ev.error === 'network') {
+        setMicTimedOut(true);
         setMicError('سرویس تشخیص گفتار در دسترس نیست (اینترنت را بررسی کن یا دستی ادامه بده).');
       } else if (ev.error === 'no-speech') {
         setMicError('صدایی شنیده نشد؛ دوباره روی میکروفون بزن و واضح‌تر بخون.');
       } else {
+        setMicTimedOut(true);
         setMicError('تشخیص صدا انجام نشد؛ می‌توانی دوباره امتحان کنی یا ادامه دهی.');
       }
     };
 
     rec.onend = () => {
+      clearMicTimeout();
       setIsListeningMic(false);
       recognitionRef.current = null;
     };
 
     try {
       setIsListeningMic(true);
+      armTimeout();
       rec.start();
     } catch {
+      clearMicTimeout();
       setIsListeningMic(false);
       recognitionRef.current = null;
+      setMicTimedOut(true);
       setMicError('شروع میکروفون ممکن نشد؛ دوباره تلاش کن.');
     }
   };
@@ -513,214 +573,285 @@ export const SessionView: React.FC<SessionViewProps> = ({
     }
   };
 
-  // Switch Quiet Mode live mid-session without restarting
+  // Switch Quiet Mode live mid-session without mutating base_kind (fully reversible)
   const handleCycleQuietMode = async () => {
     const order: QuietMode[] = ['normal', 'quiet', 'silent'];
     const nextQuiet = order[(order.indexOf(session.quiet_mode) + 1) % order.length];
     onQuietModeChange(nextQuiet);
-    const updatedItems = session.items.map((item, idx) => {
-      if (idx < session.current_index || item.completed) return item;
-      const transformed = transformExerciseForQuietMode(item.kind, nextQuiet);
-      return {
-        ...item,
-        kind: transformed,
-        skill:
-          nextQuiet === 'silent' && item.skill === 'listening'
-            ? ('recognition' as const)
-            : item.skill,
-      };
+    const nextSession = dailySessionReducer(session, {
+      type: 'CYCLE_QUIET_MODE',
+      nextQuiet,
+      nowIso: new Date().toISOString(),
     });
-    const nextSession: SessionRecord = {
-      ...session,
-      quiet_mode: nextQuiet,
-      items: updatedItems,
-    };
     setSession(nextSession);
     await saveSessionAtomic(nextSession);
     const msgs: Record<QuietMode, string> = {
       normal: 'صدا و تمرین گفتاری فعال شد',
-      quiet: 'حالت بی‌صدا: تمرین‌های گفتاری به شنیدن و لمس تبدیل شدند',
+      quiet: 'حالت بی‌صدا: تمرین‌های گفتاری به ساخت جمله تبدیل شدند',
       silent: 'حالت کاملاً ساکت: بدون نیاز به صدا یا صحبت',
     };
     onTriggerToast(msgs[nextQuiet]);
   };
 
+  const handleBackgroundPersist = (elapsedMs: number) => {
+    const current = sessionRef.current;
+    if (showSummary || current.status === 'completed' || current.status === 'partial_completed') {
+      return;
+    }
+    const updated: SessionRecord = {
+      ...current,
+      elapsed_active_ms: elapsedMs,
+      last_activity_at: new Date().toISOString(),
+    };
+    void saveSessionAtomic(updated);
+  };
+
   const commitItemAndAdvance = async (params: {
     rating: FsrsRating | null;
     isCorrect: boolean;
-    skippedMastered?: boolean;
-    deferredDays?: number;
-    parkedStubborn?: boolean;
     produced?: boolean;
     learnedNew?: boolean;
+    introduceOnly?: boolean;
+    skipFsrs?: boolean;
   }) => {
     if (!currentItem) return;
     const now = new Date();
+    const nowIso = now.toISOString();
     const learningDay = getLearningDay(now, settings.day_boundary_hour);
     const responseMs = Math.max(500, Date.now() - itemStartTime);
 
-    if (
-      hydrated &&
-      params.rating &&
-      !params.skippedMastered &&
-      !params.deferredDays &&
-      !params.parkedStubborn
-    ) {
+    let updatedProgress: UserWordProgress | null = null;
+    let reviewEvent: ReviewEvent | null = null;
+    let fsrsCommittedWordId: number | undefined;
+    let fsrsFailedWordId: number | undefined;
+
+    if (hydrated) {
       const base =
         hydrated.progress ??
         createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
-      const updatedProgress =
-        currentItem.kind === 'mastered_check'
-          ? resolveMasteredCheck(
-              base,
-              params.isCorrect,
-              now,
-              settings.rest_days,
-              settings.day_boundary_hour
-            )
-          : scheduleFsrs(
-              base,
-              params.rating,
-              currentItem.skill,
-              now,
-              settings.rest_days,
-              settings.day_boundary_hour
-            );
-      await saveProgressAndEvent(updatedProgress, {
-        id: `ev_${Date.now()}_${hydrated.word.id}`,
-        word_id: hydrated.word.id,
-        course_id: session.course_id,
-        rating: params.rating,
-        skill: currentItem.skill,
-        is_correct: params.isCorrect,
-        response_ms: responseMs,
-        event_type: currentItem.kind === 'mastered_check' ? 'mastered_check' : 'review',
-        learning_day: learningDay,
-        created_at: now.toISOString(),
-        synced: false,
-      });
+      const alreadyCommittedSet = new Set(session.fsrs_committed_word_ids ?? []);
+      const alreadyFailedSet = new Set(session.fsrs_failed_word_ids ?? []);
+
+      if (params.introduceOnly) {
+        // new_word_intro never runs FSRS — only marks new -> learning gently
+        updatedProgress = markWordIntroduced(
+          base,
+          now,
+          settings.rest_days,
+          settings.day_boundary_hour
+        );
+        reviewEvent = {
+          id: `ev_intro_${Date.now()}_${hydrated.word.id}`,
+          word_id: hydrated.word.id,
+          course_id: session.course_id,
+          rating: 3,
+          skill: currentItem.skill,
+          is_correct: true,
+          response_ms: responseMs,
+          event_type: 'review',
+          skipped_fsrs: true,
+          effective_kind: currentItem.kind,
+          learning_day: learningDay,
+          created_at: nowIso,
+          synced: false,
+        };
+      } else if (params.skipFsrs) {
+        // warmup_win is a pure psychological win — never inflates FSRS intervals
+        reviewEvent = {
+          id: `ev_warm_${Date.now()}_${hydrated.word.id}`,
+          word_id: hydrated.word.id,
+          course_id: session.course_id,
+          rating: 3,
+          skill: currentItem.skill,
+          is_correct: params.isCorrect,
+          response_ms: responseMs,
+          event_type: 'review',
+          skipped_fsrs: true,
+          effective_kind: currentItem.kind,
+          learning_day: learningDay,
+          created_at: nowIso,
+          synced: false,
+        };
+      } else if (params.rating) {
+        const alreadyCommitted = alreadyCommittedSet.has(hydrated.word.id);
+        const alreadyFailed = alreadyFailedSet.has(hydrated.word.id);
+        const isStubborn = currentItem.kind === 'stubborn_treatment';
+
+        if (alreadyCommitted && params.isCorrect) {
+          // Word already got an FSRS update in this session: update skill score only
+          updatedProgress = updateSkillOnly(base, currentItem.skill, true, now);
+        } else if (alreadyCommitted && !params.isCorrect && alreadyFailed) {
+          updatedProgress = updateSkillOnly(base, currentItem.skill, false, now);
+        } else {
+          // First active FSRS update for this word, OR keeping the worst (lapse) result of the session
+          const effectiveRating: FsrsRating = alreadyCommitted ? 1 : params.rating;
+          updatedProgress =
+            currentItem.kind === 'mastered_check'
+              ? resolveMasteredCheck(
+                  base,
+                  params.isCorrect,
+                  now,
+                  settings.rest_days,
+                  settings.day_boundary_hour
+                )
+              : scheduleFsrs(
+                  base,
+                  effectiveRating,
+                  currentItem.skill,
+                  now,
+                  settings.rest_days,
+                  settings.day_boundary_hour
+                );
+          fsrsCommittedWordId = hydrated.word.id;
+          if (!params.isCorrect) {
+            fsrsFailedWordId = hydrated.word.id;
+          }
+        }
+
+        if (isStubborn) {
+          updatedProgress = {
+            ...updatedProgress,
+            last_stubborn_shown_at: nowIso,
+          };
+        }
+
+        reviewEvent = {
+          id: `ev_${Date.now()}_${hydrated.word.id}`,
+          word_id: hydrated.word.id,
+          course_id: session.course_id,
+          rating: params.rating,
+          skill: currentItem.skill,
+          is_correct: params.isCorrect,
+          response_ms: responseMs,
+          event_type:
+            currentItem.kind === 'mastered_check'
+              ? 'mastered_check'
+              : isStubborn
+              ? 'parked_treatment'
+              : 'review',
+          skipped_fsrs: alreadyCommitted && (params.isCorrect || alreadyFailed),
+          effective_kind: currentItem.kind,
+          learning_day: learningDay,
+          created_at: nowIso,
+          synced: false,
+        };
+      }
     }
 
-    const rawUpdatedItems = session.items.map((it, idx) =>
-      idx === session.current_index
-        ? {
-            ...it,
-            completed: true,
-            is_correct: params.isCorrect,
-            rating: params.rating,
-            skipped_mastered: Boolean(params.skippedMastered),
-            deferred_days: params.deferredDays ?? null,
-            parked_stubborn: Boolean(params.parkedStubborn),
-            answered_at: now.toISOString(),
-          }
-        : it
-    );
-    // If user marked a word as "mastered_skip" mid-session, also drop any later queued cards (e.g. spelling) for that same word.
-    const updatedItems =
-      params.skippedMastered && currentItem.word_id
-        ? rawUpdatedItems.filter(
-            (it, idx) => idx <= session.current_index || it.word_id !== currentItem.word_id
-          )
-        : rawUpdatedItems;
+    const nextSession = dailySessionReducer(session, {
+      type: 'COMMIT_AND_ADVANCE',
+      rating: params.skipFsrs || params.introduceOnly ? null : params.rating,
+      isCorrect: params.isCorrect,
+      produced: params.produced,
+      learnedNew: params.learnedNew,
+      fsrsCommittedWordId,
+      fsrsFailedWordId,
+      remainingSec: remainingSecRef.current,
+      elapsedActiveMs: elapsedMsRef.current,
+      leitnerDueCount,
+      nowIso,
+      toFaDigits,
+    });
 
-    const nextIndex = session.current_index + 1;
-    const nextItem = updatedItems[nextIndex];
-    const timeUp = remainingSec <= 0;
-    const skipNewDueToTime =
-      nextItem?.kind === 'new_word_intro' && !shouldContinueAddingNewWord(remainingSec);
+    await commitCardStepAtomic({
+      session: nextSession,
+      progress: updatedProgress,
+      reviewEvent,
+    });
 
-    const shouldFinishNow =
-      nextIndex >= updatedItems.length ||
-      timeUp ||
-      (skipNewDueToTime && nextIndex >= updatedItems.length - 1);
-
-    const correctCount = session.correct_count + (params.isCorrect ? 1 : 0);
-    const answeredCount = session.answered_count + (params.skippedMastered ? 0 : 1);
-    const producedCount = session.produced_count + (params.produced ? 1 : 0);
-    const newWordsLearned = session.new_words_learned + (params.learnedNew ? 1 : 0);
-    const elapsedActiveMs = (session.time_budget_sec - remainingSec) * 1000;
-
-    if (shouldFinishNow) {
-      const capabilitySummary = session.is_return_session
-        ? 'برگشتن همیشه از ادامه دادن سخت‌تره؛ دمت گرم که اومدی.'
-        : producedCount > 0
-        ? `امروز ${toFaDigits(producedCount)} بار خودت واژه یا جمله تولید کردی و ${toFaDigits(leitnerDueCount)} کارت در لایتنر منتظر مرورند.`
-        : `امروز ${toFaDigits(correctCount)} کلمه و نکته را با موفقیت مرور و تثبیت کردی.`;
-
-      const completedSession: SessionRecord = {
-        ...session,
-        items: updatedItems,
-        current_index: Math.min(nextIndex, updatedItems.length - 1),
-        status: 'completed',
-        ended_at: now.toISOString(),
-        elapsed_active_ms: elapsedActiveMs,
-        correct_count: correctCount,
-        answered_count: answeredCount,
-        produced_count: producedCount,
-        new_words_learned: newWordsLearned,
-        capability_summary_fa: capabilitySummary,
-      };
-      await saveSessionAtomic(completedSession);
-      await recordSessionCompletion(completedSession, now, settings);
-      setSession(completedSession);
+    if (nextSession.status === 'completed') {
+      await recordSessionCompletion(nextSession, now, settings);
+      setSession(nextSession);
       playChime('complete', combo);
       triggerHaptic('success', settings.reduced_motion);
       setShowSummary(true);
       return;
     }
 
-    let resolvedNextIndex = nextIndex;
-    if (skipNewDueToTime) {
-      const wrapIdx = updatedItems.findIndex(
-        (it, idx) => idx > nextIndex && it.kind !== 'new_word_intro'
-      );
-      resolvedNextIndex = wrapIdx >= 0 ? wrapIdx : updatedItems.length - 1;
-    }
-
-    const nextSession: SessionRecord = {
-      ...session,
-      items: updatedItems,
-      current_index: resolvedNextIndex,
-      elapsed_active_ms: elapsedActiveMs,
-      correct_count: correctCount,
-      answered_count: answeredCount,
-      produced_count: producedCount,
-      new_words_learned: newWordsLearned,
-    };
-    await saveSessionAtomic(nextSession);
     setSession(nextSession);
+  };
+
+  const applyUndoRestore = async (
+    previousProgress: UserWordProgress,
+    snap: ReturnType<typeof captureUndoSnapshot>
+  ) => {
+    clearUndoSyncLock();
+    const nowIso = buildUndoTimestampIso(snap.mutatedAtIso);
+    const restoredProgress: UserWordProgress = {
+      ...previousProgress,
+      updated_at: nowIso,
+    };
+    const restoredSession = dailySessionReducer(sessionRef.current, {
+      type: 'RESTORE_SNAPSHOT',
+      snapshot: snap,
+      nowIso,
+    });
+    await commitCardStepAtomic({
+      session: restoredSession,
+      progress: restoredProgress,
+      deleteReviewEventId: snap.createdReviewEventId ?? null,
+    });
+    setSession(restoredSession);
+    setShowSummary(false);
   };
 
   const handleMasteredSkipInstant = async () => {
     if (!hydrated) return;
     const now = new Date();
+    const nowIso = now.toISOString();
     const base =
       hydrated.progress ??
       createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
+    const previousSnapshot = { ...base };
     const skipped = markMasteredSkip(base, now, settings.rest_days, settings.day_boundary_hour);
-    await saveProgressAndEvent(skipped, {
-      id: `ev_skip_${Date.now()}_${hydrated.word.id}`,
-      word_id: hydrated.word.id,
-      course_id: session.course_id,
-      rating: 4,
-      skill: 'recognition',
-      is_correct: true,
-      response_ms: Date.now() - itemStartTime,
-      event_type: 'mastered_skip',
-      learning_day: getLearningDay(now, settings.day_boundary_hour),
-      created_at: now.toISOString(),
-      synced: false,
+    const evId = `ev_skip_${Date.now()}_${hydrated.word.id}`;
+    const snap = captureUndoSnapshot(session, hydrated.word.id, skipped.updated_at, evId);
+
+    const nextSession = dailySessionReducer(session, {
+      type: 'REMOVE_WORD_AND_ADVANCE',
+      kind: 'skipped_mastered',
+      remainingSec: remainingSecRef.current,
+      elapsedActiveMs: elapsedMsRef.current,
+      leitnerDueCount,
+      nowIso,
+      toFaDigits,
     });
+
+    await commitCardStepAtomic({
+      session: nextSession,
+      progress: skipped,
+      reviewEvent: {
+        id: evId,
+        word_id: hydrated.word.id,
+        course_id: session.course_id,
+        rating: 4,
+        skill: 'recognition',
+        is_correct: true,
+        response_ms: Date.now() - itemStartTime,
+        event_type: 'mastered_skip',
+        effective_kind: currentItem?.kind,
+        learning_day: getLearningDay(now, settings.day_boundary_hour),
+        created_at: nowIso,
+        synced: false,
+      },
+    });
+    if (nextSession.status === 'completed') {
+      await recordSessionCompletion(nextSession, now, settings);
+      setShowSummary(true);
+    }
+    setSession(nextSession);
+
+    beginUndoSyncLock(5000);
     triggerHaptic('light', settings.reduced_motion);
     onTriggerToast(`«${hydrated.word.word}» رد شد (از سهمیهٔ امروز کم نشد)`, () => {
-      void saveProgressAndEvent(base);
+      void applyUndoRestore(previousSnapshot, snap);
     });
-    await commitItemAndAdvance({ rating: null, isCorrect: true, skippedMastered: true });
   };
 
   const handleManualDefer = async (days: 7 | 14 | 30) => {
     if (!hydrated) return;
     const now = new Date();
+    const nowIso = now.toISOString();
     const base =
       hydrated.progress ??
       createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
@@ -731,52 +862,103 @@ export const SessionView: React.FC<SessionViewProps> = ({
       settings.rest_days,
       settings.day_boundary_hour
     );
-    await saveProgressAndEvent(updated, {
-      id: `ev_def_${Date.now()}_${hydrated.word.id}`,
-      word_id: hydrated.word.id,
-      course_id: session.course_id,
-      rating: 4,
-      skill: 'recognition',
-      is_correct: true,
-      response_ms: Date.now() - itemStartTime,
-      event_type: 'manual_defer',
-      learning_day: getLearningDay(now, settings.day_boundary_hour),
-      created_at: now.toISOString(),
-      synced: false,
+    const evId = `ev_def_${Date.now()}_${hydrated.word.id}`;
+    const snap = captureUndoSnapshot(session, hydrated.word.id, updated.updated_at, evId);
+
+    const nextSession = dailySessionReducer(session, {
+      type: 'REMOVE_WORD_AND_ADVANCE',
+      kind: 'deferred',
+      deferredDays: days,
+      remainingSec: remainingSecRef.current,
+      elapsedActiveMs: elapsedMsRef.current,
+      leitnerDueCount,
+      nowIso,
+      toFaDigits,
     });
+
+    await commitCardStepAtomic({
+      session: nextSession,
+      progress: updated,
+      reviewEvent: {
+        id: evId,
+        word_id: hydrated.word.id,
+        course_id: session.course_id,
+        rating: 4,
+        skill: 'recognition',
+        is_correct: true,
+        response_ms: Date.now() - itemStartTime,
+        event_type: 'manual_defer',
+        effective_kind: currentItem?.kind,
+        learning_day: getLearningDay(now, settings.day_boundary_hour),
+        created_at: nowIso,
+        synced: false,
+      },
+    });
+    if (nextSession.status === 'completed') {
+      await recordSessionCompletion(nextSession, now, settings);
+      setShowSummary(true);
+    }
+    setSession(nextSession);
+
     const lbl = days === 7 ? '۱ هفته دیگر' : days === 14 ? '۲ هفته دیگر' : '۱ ماه دیگر';
+    beginUndoSyncLock(5000);
     onTriggerToast(`«${hydrated.word.word}» برای ${lbl} زمان‌بندی شد`, () => {
-      void saveProgressAndEvent(previousSnapshot);
+      void applyUndoRestore(previousSnapshot, snap);
     });
     setShowDeferMenu(false);
     triggerHaptic('light', settings.reduced_motion);
-    await commitItemAndAdvance({ rating: null, isCorrect: true, deferredDays: days });
   };
 
   const handleParkStubborn = async () => {
     if (!hydrated) return;
+    const now = new Date();
+    const nowIso = now.toISOString();
     const base =
       hydrated.progress ??
       createInitialProgress(hydrated.word.id, hydrated.word.course_id || session.course_id);
-    await saveProgressAndEvent({
+    const previousSnapshot = { ...base };
+    const parked: UserWordProgress = {
       ...base,
       status: 'parked',
       due_at: null,
-      updated_at: new Date().toISOString(),
+      parked_at: base.parked_at ?? nowIso,
+      last_stubborn_shown_at: nowIso,
+      updated_at: nowIso,
+    };
+    const snap = captureUndoSnapshot(session, hydrated.word.id, nowIso);
+
+    const nextSession = dailySessionReducer(session, {
+      type: 'REMOVE_WORD_AND_ADVANCE',
+      kind: 'parked',
+      remainingSec: remainingSecRef.current,
+      elapsedActiveMs: elapsedMsRef.current,
+      leitnerDueCount,
+      nowIso,
+      toFaDigits,
     });
+
+    await commitCardStepAtomic({
+      session: nextSession,
+      progress: parked,
+    });
+    if (nextSession.status === 'completed') {
+      await recordSessionCompletion(nextSession, now, settings);
+      setShowSummary(true);
+    }
+    setSession(nextSession);
     setShowStubbornModal(false);
-    onTriggerToast('کلمه موقتاً کنار گذاشته شد و با درمان آماده برمی‌گردد');
-    await commitItemAndAdvance({ rating: null, isCorrect: true, parkedStubborn: true });
+    beginUndoSyncLock(5000);
+    onTriggerToast('کلمه موقتاً کنار گذاشته شد و با درمان آماده برمی‌گردد', () => {
+      void applyUndoRestore(previousSnapshot, snap);
+    });
   };
 
   const handlePauseAndExit = async () => {
-    const now = new Date();
-    const paused: SessionRecord = {
-      ...session,
-      status: 'paused_resumable',
-      paused_at: now.toISOString(),
-      elapsed_active_ms: (session.time_budget_sec - remainingSec) * 1000,
-    };
+    const paused = dailySessionReducer(session, {
+      type: 'PAUSE',
+      elapsedActiveMs: elapsedMsRef.current,
+      nowIso: new Date().toISOString(),
+    });
     await saveSessionAtomic(paused);
     onTriggerToast('جلسه ذخیره شد؛ تا ۲ ساعت دیگر می‌توانی از همان‌جا ادامه دهی.');
     onExitSession();
@@ -784,62 +966,100 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   const handleFinishEarlyNoPenalty = async () => {
     const now = new Date();
-    const finished: SessionRecord = {
-      ...session,
-      status: 'completed',
-      ended_at: now.toISOString(),
-      elapsed_active_ms: (session.time_budget_sec - remainingSec) * 1000,
-      capability_summary_fa: 'تا همین‌جا عالی پیش رفتی؛ بقیهٔ تمرین‌ها آرام به بعد منتقل شدند.',
-    };
+    const finished = dailySessionReducer(session, {
+      type: 'FINISH_EARLY',
+      elapsedActiveMs: elapsedMsRef.current,
+      nowIso: now.toISOString(),
+    });
     await saveSessionAtomic(finished);
-    await recordSessionCompletion(finished, now, settings);
+    if (finished.status === 'completed') {
+      await recordSessionCompletion(finished, now, settings);
+    }
     setSession(finished);
     playChime('complete', combo);
     setShowSummary(true);
   };
 
-  const formatTimer = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${s < 10 ? '0' : ''}${s}`;
+  const word = hydrated?.word;
+
+  const handleContinueFromFeedback = () => {
+    if (!currentItem || !cardAnswered || !cardResult) return;
+    const autoRating: FsrsRating = cardResult.correct
+      ? currentItem.kind === 'spelling' && showSpellingHint
+        ? 2
+        : 3
+      : 1;
+    void commitItemAndAdvance({
+      rating: autoRating,
+      isCorrect: cardResult.correct,
+      produced: currentItem.skill === 'production',
+    });
   };
 
-  const word = hydrated?.word;
-  const ratingPreviews = useMemo(() => {
-    if (!word || !currentItem) return null;
-    const now = new Date();
-    const todayStr = getLearningDay(now, settings.day_boundary_hour);
-    const baseProgress =
-      hydrated?.progress ??
-      createInitialProgress(word.id, word.course_id || session.course_id);
-    const formatPreview = (rating: FsrsRating): string => {
-      const next = scheduleFsrs(
-        baseProgress,
-        rating,
-        currentItem.skill,
-        now,
-        settings.rest_days,
-        settings.day_boundary_hour
-      );
-      if (next.status === 'parked' || !next.due_at) return 'توقف موقت';
-      const days = Math.max(
-        1,
-        diffLearningDays(todayStr, getLearningDay(new Date(next.due_at), settings.day_boundary_hour))
-      );
-      if (days === 1) return 'فردا';
-      if (days >= 30) {
-        const months = Math.round(days / 30);
-        return `~${toFaDigits(months)} ماه`;
+  const handleKeyboardChoice = (index: number) => {
+    if (!word || !currentItem || cardAnswered) return;
+    if (currentItem.kind === 'warmup_win') {
+      const opt = recognitionChoices[index];
+      if (!opt) return;
+      const isTarget = opt.id === word.id;
+      setWarmupPickedId(opt.id);
+      if (isTarget) {
+        playChime('step', combo);
+        triggerHaptic('light', settings.reduced_motion);
+        setCombo((c) => c + 1);
+        window.setTimeout(() => {
+          void commitItemAndAdvance({ rating: null, isCorrect: true, skipFsrs: true });
+        }, 560);
+      } else {
+        setCombo(0);
+        playChime('miss', 0);
+        onTriggerToast(`تقریباً! دوباره نگاه کن: «${word.word}» یعنی ${word.translation_fa}`);
       }
-      return `${toFaDigits(days)} روز`;
-    };
-    return {
-      1: formatPreview(1),
-      2: formatPreview(2),
-      3: formatPreview(3),
-      4: formatPreview(4),
-    } as Record<FsrsRating, string>;
-  }, [word, hydrated?.progress, currentItem, session.course_id, settings.day_boundary_hour, settings.rest_days]);
+      return;
+    }
+    if (currentItem.kind === 'recognition' || currentItem.kind === 'listening_discriminate') {
+      const choice = recognitionChoices[index];
+      if (!choice) return;
+      const isTarget = choice.id === word.id;
+      setCardAnswered(true);
+      setCardResult({
+        correct: isTarget,
+        message: isTarget
+          ? `درست بود! ${word.translation_fa}`
+          : `نزدیک بود! معنی دقیق: ${word.translation_fa}`,
+      });
+      if (isTarget) {
+        playChime('step', combo);
+        setCombo((c) => c + 1);
+      } else {
+        playChime('miss', 0);
+        setCombo(0);
+      }
+    }
+  };
+
+  useSessionKeyboardShortcuts({
+    enabled: !showSummary && !showStubbornModal && !showDeferMenu,
+    onSelectChoiceIndex: handleKeyboardChoice,
+    onReplayAudio:
+      session.quiet_mode !== 'silent' && word
+        ? () => void handlePlayWord(word.word)
+        : undefined,
+    onContinue: cardAnswered && cardResult
+      ? handleContinueFromFeedback
+      : currentItem?.kind === 'new_word_intro' && word
+      ? () => {
+          playChime('step', combo);
+          setCombo((c) => c + 1);
+          void commitItemAndAdvance({
+            rating: null,
+            isCorrect: true,
+            learnedNew: true,
+            introduceOnly: true,
+          });
+        }
+      : undefined,
+  });
 
   if (showSummary) {
     return (
@@ -919,10 +1139,14 @@ export const SessionView: React.FC<SessionViewProps> = ({
               مرحلهٔ {toFaDigits(session.current_index + 1)} از {toFaDigits(session.items.length)} ·{' '}
               {stageLabel}
             </span>
-            <span className="font-en inline-flex items-center gap-1 text-fuchsia-600 dark:text-fuchsia-300 tabular-nums">
-              <Clock className="w-3 h-3" />
-              {formatTimer(remainingSec)}
-            </span>
+            <SessionTimer
+              timeBudgetSec={session.time_budget_sec}
+              initialElapsedMs={session.elapsed_active_ms}
+              paused={showSummary}
+              elapsedMsRef={elapsedMsRef}
+              remainingSecRef={remainingSecRef}
+              onBackgroundPause={handleBackgroundPersist}
+            />
           </div>
           <StripedLiquidBar
             percent={progressPct}
@@ -1007,7 +1231,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
                         triggerHaptic('light', settings.reduced_motion);
                         setCombo((c) => c + 1);
                         window.setTimeout(() => {
-                          void commitItemAndAdvance({ rating: 4, isCorrect: true });
+                          void commitItemAndAdvance({
+                            rating: null,
+                            isCorrect: true,
+                            skipFsrs: true,
+                          });
                         }, 560);
                       } else {
                         setCombo(0);
@@ -1242,7 +1470,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
               onClick={() => {
                 playChime('step', combo);
                 setCombo((c) => c + 1);
-                void commitItemAndAdvance({ rating: 3, isCorrect: true, learnedNew: true });
+                void commitItemAndAdvance({
+                  rating: null,
+                  isCorrect: true,
+                  learnedNew: true,
+                  introduceOnly: true,
+                });
               }}
               className="w-full py-4 rounded-[24px] font-extrabold text-sm active:scale-[0.98] transition bg-zinc-900 text-white hover:bg-zinc-800 shadow-[0_10px_28px_rgba(24,24,27,0.22)] dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-100 dark:shadow-[0_10px_28px_rgba(255,255,255,0.14)]"
             >
@@ -1624,7 +1857,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
                             message: 'تمرین تلفظ ثبت شد — آفرین که با صدای بلند خوندی!',
                           });
                         }}
-                        className="text-[11px] font-bold text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-white underline underline-offset-4"
+                        className={
+                          micTimedOut
+                            ? 'w-full py-3 rounded-2xl text-xs font-extrabold bg-amber-500/15 border border-amber-400/40 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200 active:scale-[0.98] transition'
+                            : 'text-[11px] font-bold text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-white underline underline-offset-4'
+                        }
                       >
                         میکروفون ندارم · بلند خوندم و ادامه می‌دم
                       </button>
@@ -1636,78 +1873,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
           </div>
         )}
 
-        {/* ==================== 5. SHADOWING (LIVE, NO RECORDING) ==================== */}
-        {currentItem.kind === 'shadowing' && word && (
-          <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
-            <div className="joy-card rounded-[30px] p-6 space-y-5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold bg-fuchsia-500/12 text-fuchsia-700 dark:bg-fuchsia-500/22 dark:text-fuchsia-200">
-                  <Volume2 className="w-3.5 h-3.5" />
-                  <span>سایه‌زنی زنده</span>
-                </span>
-                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                  <Shield className="w-3 h-3" />
-                  <span>بدون ضبط صدا</span>
-                </span>
-              </div>
-
-              <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-                جمله را بشنو و هم‌زمان یا بلافاصله با صدای خودت تکرار کن. روی هر کلمه ضربه بزنی اطلاعاتش باز می‌شود.
-              </p>
-
-              <div className="rounded-2xl p-4 border text-center space-y-2 bg-gradient-to-br from-violet-500/10 to-fuchsia-500/10 border-violet-400/20 dark:from-violet-500/18 dark:to-fuchsia-500/15 dark:border-violet-400/25">
-                <p dir="ltr" className="text-lg font-extrabold leading-relaxed">
-                  <TappableEnglishSentence
-                    text={hydrated?.examples[0]?.en ?? `I use ${word.word} every day.`}
-                    knownWordsSet={knownWordsSet}
-                    onLookupWord={(clean, display) => onLookupTerm({ term: clean, display })}
-                  />
-                </p>
-                {hydrated?.examples[0]?.fa && (
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">{hydrated.examples[0].fa}</p>
-                )}
-              </div>
-
-              <div className="flex justify-center pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handlePlayWord(hydrated?.examples[0]?.en ?? word.word);
-                    setShadowDone(true);
-                  }}
-                  className={`w-20 h-20 rounded-full bg-gradient-to-br from-violet-600 to-fuchsia-500 text-white flex flex-col items-center justify-center gap-1 shadow-[0_14px_32px_rgba(168,85,247,0.45)] active:scale-90 transition ${
-                    isSpeaking ? 'scale-105' : ''
-                  }`}
-                >
-                  {isSpeaking ? <AudioWaveBars active colorClass="bg-white" /> : <Volume2 className="w-7 h-7" />}
-                  <span className="text-[10px] font-bold">پخش مدل</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  playChime('step', combo);
-                  void commitItemAndAdvance({ rating: 3, isCorrect: true, produced: true });
-                }}
-                className="w-full py-4 rounded-[24px] font-extrabold text-sm active:scale-[0.98] transition bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
-              >
-                {shadowDone ? 'بلند تکرارش کردم · بعدی' : 'تکرار کردم · ادامه'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCycleQuietMode()}
-                className="w-full py-3 rounded-[20px] text-xs font-bold transition active:scale-95 text-violet-700 bg-violet-500/10 dark:text-violet-200 dark:bg-violet-500/20 dark:border dark:border-violet-400/25"
-              >
-                الان نمی‌توانم حرف بزنم ← تبدیل به حالت بی‌صدا
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* ==================== 6. SENTENCE ORDER CHIP BUILDER ==================== */}
+        {/* ==================== 5. SENTENCE ORDER CHIP BUILDER ==================== */}
         {currentItem.kind === 'sentence_order' && word && (
           <div key={currentItem.id} className="joy-enter flex flex-col gap-4">
             <div className="joy-card rounded-[30px] p-5 space-y-5">
@@ -1912,103 +2078,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
           </div>
         )}
 
-        {/* ==================== 9. GRAMMAR DRILL ==================== */}
-        {currentItem.kind === 'grammar_drill' && activeGrammar && (
-          <div key={currentItem.id} className="joy-enter joy-card rounded-[30px] p-5 space-y-4">
-            <div className="rounded-2xl p-4 space-y-2 bg-violet-50/80 border border-violet-200/70 dark:bg-violet-500/14 dark:border-violet-400/25">
-              <p className="text-sm font-black text-violet-900 dark:text-fuchsia-200">
-                {activeGrammar.title_fa}
-              </p>
-              <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-                {activeGrammar.explanation_fa}
-              </p>
-              <div className="pt-1 space-y-1">
-                {activeGrammar.examples.map((ex, i) => (
-                  <p key={i} dir="ltr" className="font-en text-xs font-semibold text-left">
-                    • {ex.en}
-                  </p>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <p className="text-xs font-bold text-zinc-600 dark:text-zinc-300">
-                {activeGrammar.drill_prompt_fa}
-              </p>
-              <p dir="ltr" className="font-en text-base font-extrabold text-center py-2">
-                {activeGrammar.drill_sentence_before} _____ {activeGrammar.drill_sentence_after}
-              </p>
-              <div className="grid grid-cols-3 gap-2">
-                {activeGrammar.drill_options.map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    disabled={cardAnswered}
-                    onClick={() => {
-                      const ok = opt === activeGrammar.drill_answer;
-                      setCardAnswered(true);
-                      setCardResult({
-                        correct: ok,
-                        message: ok
-                          ? 'دقیقاً درست بود!'
-                          : `گزینهٔ درست: ${activeGrammar.drill_answer}`,
-                      });
-                      playChime(ok ? 'step' : 'miss', combo);
-                    }}
-                    className={`font-en py-3 rounded-2xl border text-xs font-extrabold transition active:scale-95 ${
-                      cardAnswered && opt === activeGrammar.drill_answer
-                        ? 'bg-emerald-500 text-white border-emerald-500 joy-success-pulse'
-                        : 'bg-zinc-50 border-zinc-200/80 dark:bg-white/[0.07] dark:border-white/10'
-                    }`}
-                  >
-                    {opt}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ==================== 10. MISSION WRAP ==================== */}
-        {currentItem.kind === 'mission_wrap' && (
-          <div key={currentItem.id} className="joy-enter joy-card rounded-[30px] p-5 space-y-4">
-            <p className="text-sm font-black">
-              تولید کوتاه پایانی (مقایسه با جملهٔ مدل)
-            </p>
-            <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-              یک یا دو جمله دربارهٔ امروز یا صبح خودت بنویس تا با نمونهٔ مدل مقایسه کنی:
-            </p>
-            <textarea
-              dir="ltr"
-              rows={3}
-              value={missionSelfDraft}
-              onChange={(e) => setMissionSelfDraft(e.target.value)}
-              placeholder="Write 1–2 short English sentences..."
-              className="font-en w-full rounded-2xl p-3.5 text-sm outline-none focus:ring-2 focus:ring-violet-500 bg-zinc-100 text-zinc-900 dark:bg-white/10 dark:text-white dark:border dark:border-white/10"
-            />
-            {!cardAnswered && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCardAnswered(true);
-                  setCardResult({
-                    correct: true,
-                    message:
-                      'جملهٔ مدل برای مقایسه: Every morning I wake up early, drink coffee, and get ready for work.',
-                  });
-                  playChime('step', combo);
-                }}
-                className="w-full py-3.5 rounded-2xl bg-gradient-to-l from-violet-600 to-fuchsia-500 text-white text-sm font-extrabold active:scale-[0.98] transition"
-              >
-                مقایسه با جملهٔ مدل
-              </button>
-            )}
-          </div>
-        )}
-
         {/* Calm Feedback + Automatic FSRS Scheduling (Single Continue Button) */}
         {cardAnswered && cardResult && (
-          <div className="joy-pop space-y-3 pt-1">
+          <div className="joy-pop space-y-3 pt-1" role="status" aria-live="polite">
             <div
               className={`rounded-2xl px-4 py-3 text-xs font-bold text-center border ${
                 cardResult.correct
@@ -2021,18 +2093,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                const autoRating: FsrsRating = cardResult.correct
-                  ? currentItem.kind === 'spelling' && showSpellingHint
-                    ? 2
-                    : 3
-                  : 1;
-                void commitItemAndAdvance({
-                  rating: autoRating,
-                  isCorrect: cardResult.correct,
-                  produced: currentItem.skill === 'production',
-                });
-              }}
+              onClick={handleContinueFromFeedback}
               className="w-full py-4 rounded-[24px] bg-gradient-to-l from-violet-600 to-indigo-600 text-white font-extrabold text-sm shadow-[0_10px_24px_rgba(99,102,241,0.32)] active:scale-[0.98] transition"
             >
               {session.current_index >= session.items.length - 1
@@ -2111,7 +2172,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   await saveUserWordNote(word.id, personalNoteSentence, personalNoteKeyword);
                   setShowStubbornModal(false);
                   onTriggerToast('یادداشت شخصی ذخیره شد');
-                  await commitItemAndAdvance({ rating: 2, isCorrect: true, learnedNew: true });
+                  await commitItemAndAdvance({
+                    rating: null,
+                    isCorrect: true,
+                    learnedNew: true,
+                    introduceOnly: true,
+                  });
                 }}
                 className="flex-1 py-3.5 rounded-2xl text-xs font-extrabold bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
               >

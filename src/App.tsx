@@ -12,10 +12,10 @@ import { LookupTermRequest, WordDetailSheet } from './components/WordDetailSheet
 import { db } from './data/db';
 import {
   bootstrapDatabase,
+  commitSoftRescheduleAtomic,
   getHydratedWord,
   getResumableSession,
   loadCourseBundle,
-  saveProgressAndEvent,
   saveSessionAtomic,
   updateSettings,
   upsertSavedPhrase,
@@ -25,12 +25,14 @@ import {
   filterRecordsByCourse,
   getCourseProfile,
 } from './domain/courses';
-import { diffLearningDays, getLearningDay, getTimePeriod } from './domain/dayBoundary';
+import { getTimePeriod } from './domain/dayBoundary';
 import { summarizeLeitnerBoxes } from './domain/leitner';
 import { buildLexiconSearchIndex } from './domain/lexiconIndex';
-import { evaluateLoadGovernor, softRescheduleQueue } from './domain/loadGovernor';
 import { getActivePhrases } from './domain/phraseQueue';
-import { buildSessionPlan } from './domain/sessionPlanner';
+import {
+  computeTodayLoadContext,
+  prepareFreshSession,
+} from './domain/sessionOrchestrator';
 import { LeitnerView } from './features/leitner/LeitnerView';
 import { MovieView } from './features/movie/MovieView';
 import { ProgressView } from './features/progress/ProgressView';
@@ -106,6 +108,7 @@ export default function App() {
   const [showTodayMirror, setShowTodayMirror] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showMovieView, setShowMovieView] = useState(false);
+  const [leitnerReviewActive, setLeitnerReviewActive] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const triggerToast = useCallback((message: string, undoAction: (() => void) | null = null) => {
@@ -333,46 +336,17 @@ export default function App() {
     [seasons, settings?.current_season_id]
   );
 
-  const { seasonWeek, seasonProgressPercent, loadPlan } = useMemo(() => {
-    const now = new Date();
-    const boundary = settings?.day_boundary_hour ?? 4;
-    const todayStr = getLearningDay(now, boundary);
-    const seasonDays = settings
-      ? Math.max(0, diffLearningDays(settings.season_start_day || todayStr, todayStr))
-      : 0;
-    const week = Math.min(4, Math.floor(seasonDays / 7) + 1);
-    const activeCount = settings?.active_days.length ?? 0;
-    const progressPct = Math.min(100, Math.max(12, Math.round(((seasonDays + activeCount * 1.5) / 28) * 100)));
-
-    const absenceDays = settings?.last_active_learning_day
-      ? Math.max(0, diffLearningDays(settings.last_active_learning_day, todayStr))
-      : 0;
-
-    const nowMs = now.getTime();
-    const dueCount = progressList.filter(
-      (p) =>
-        (p.status === 'learning' || p.status === 'review') &&
-        p.due_at &&
-        new Date(p.due_at).getTime() <= nowMs
-    ).length;
-
-    const recentAccuracies = recentSessions
-      .filter((s) => s.status === 'completed' || s.status === 'partial_completed')
-      .slice(0, 2)
-      .map((s) => (s.answered_count > 0 ? s.correct_count / s.answered_count : 0.85));
-
-    const plan = evaluateLoadGovernor({
-      energy,
-      dueCount,
-      absenceDays,
-      recentSessionAccuracies: recentAccuracies,
-      isConsolidationWeek: week >= 4,
-      baseNewCapNormal: settings?.new_words_cap_normal ?? 5,
-      sessionsSinceSoftReschedule: settings?.last_soft_reschedule_day ? 1 : 0,
-    });
-
-    return { seasonWeek: week, seasonProgressPercent: progressPct, loadPlan: plan };
-  }, [settings, progressList, recentSessions, energy]);
+  const { seasonWeek, seasonProgressPercent, loadPlan, isConsolidationWeek } = useMemo(
+    () =>
+      computeTodayLoadContext({
+        settings,
+        progressList,
+        recentSessions,
+        energy,
+        now: new Date(),
+      }),
+    [settings, progressList, recentSessions, energy]
+  );
 
   const activePhrasesCount = useMemo(
     () => getActivePhrases(savedPhrases).length,
@@ -387,65 +361,32 @@ export default function App() {
   const startFreshSession = async () => {
     if (!settings) return;
     const now = new Date();
-    const todayStr = getLearningDay(now, settings.day_boundary_hour);
-    const localProgressMap = new Map<number, UserWordProgress>(progressMap);
-
-    const nowMs = now.getTime();
-    const dueProgress = progressList.filter(
-      (p) =>
-        (p.status === 'learning' || p.status === 'review') &&
-        p.due_at &&
-        new Date(p.due_at).getTime() <= nowMs
-    );
-
-    if (loadPlan.shouldSoftReschedule && dueProgress.length > loadPlan.softRescheduleKeepCount) {
-      const wordsMap = new Map<number, WordRecord>();
-      words.forEach((w) => wordsMap.set(w.id, w));
-      const { updatedProgress } = softRescheduleQueue(
-        dueProgress,
-        wordsMap,
-        now,
-        settings.rest_days,
-        settings.day_boundary_hour,
-        loadPlan.softRescheduleKeepCount,
-        14
-      );
-      for (const up of updatedProgress) {
-        localProgressMap.set(up.word_id, up);
-        await saveProgressAndEvent(up, {
-          id: `ev_soft_${Date.now()}_${up.word_id}`,
-          word_id: up.word_id,
-          course_id: activeCourseId,
-          rating: 3,
-          skill: up.weakest_skill,
-          is_correct: true,
-          response_ms: 0,
-          event_type: 'soft_reschedule',
-          learning_day: todayStr,
-          created_at: now.toISOString(),
-          synced: false,
-        });
-      }
-    }
-
-    const session = buildSessionPlan({
+    const prepared = prepareFreshSession({
       sessionId: `sess_${Date.now()}`,
       courseId: activeCourseId,
-      seasonId: settings.current_season_id,
-      learningDay: todayStr,
+      settings,
       energy,
       quietMode,
-      plan: loadPlan,
+      loadPlan,
+      isConsolidationWeek,
       words,
-      progressMap: localProgressMap,
+      progressList,
       grammarPoints,
       now,
-      showVulgar: settings.show_vulgar,
     });
-    session.is_consolidation_week = seasonWeek >= 4;
 
-    await saveSessionAtomic(session);
-    setActiveSession(session);
+    if (prepared.didSoftReschedule) {
+      const nextSettings = await commitSoftRescheduleAtomic({
+        session: prepared.session,
+        updatedProgress: prepared.softRescheduledUpdates,
+        events: prepared.softRescheduleEvents,
+        learningDay: prepared.learningDay,
+      });
+      if (nextSettings) setSettings(nextSettings);
+    } else {
+      await saveSessionAtomic(prepared.session);
+    }
+    setActiveSession(prepared.session);
   };
 
   const handleNavSelect = (tab: NavTab) => {
@@ -586,7 +527,9 @@ export default function App() {
         <>
           <main
             key={activeTab}
-            className="relative z-10 w-full max-w-[460px] md:max-w-[780px] lg:max-w-[920px] mx-auto px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-32"
+            className={`relative z-10 w-full max-w-[460px] md:max-w-[780px] lg:max-w-[920px] mx-auto px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] ${
+              leitnerReviewActive ? 'pb-10' : 'pb-32'
+            }`}
           >
             {activeTab === 'today' && (
               <TodayView
@@ -630,6 +573,7 @@ export default function App() {
                 onOpenWord={openWordById}
                 onDataChanged={() => void loadAllState()}
                 onTriggerToast={triggerToast}
+                onReviewActiveChange={setLeitnerReviewActive}
               />
             )}
 
@@ -671,11 +615,13 @@ export default function App() {
             )}
           </main>
 
-          <LiquidGlassNav
-            activeTab={activeTab}
-            onSelectTab={handleNavSelect}
-            hasResumableSession={Boolean(resumableSession)}
-          />
+          {!leitnerReviewActive && (
+            <LiquidGlassNav
+              activeTab={activeTab}
+              onSelectTab={handleNavSelect}
+              hasResumableSession={Boolean(resumableSession)}
+            />
+          )}
         </>
       )}
 
@@ -761,7 +707,11 @@ export default function App() {
 
       {/* Floating Undoable Toast */}
       {toast && (
-        <div className="fixed top-[max(1rem,env(safe-area-inset-top))] inset-x-4 z-[60] flex justify-center pointer-events-none">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-[max(1rem,env(safe-area-inset-top))] inset-x-4 z-[60] flex justify-center pointer-events-none"
+        >
           <div className="pointer-events-auto joy-pop flex items-center justify-between gap-3 px-4 py-3 rounded-2xl text-xs font-bold max-w-[460px] shadow-2xl bg-zinc-900/95 text-white border border-white/10 dark:bg-zinc-100 dark:text-zinc-950 dark:border-white">
             <div className="flex items-center gap-2 min-w-0">
               <Sparkles className="w-4 h-4 shrink-0 text-fuchsia-400 dark:text-violet-600" />

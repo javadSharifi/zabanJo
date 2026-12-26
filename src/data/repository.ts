@@ -69,6 +69,7 @@ export function createDefaultSettings(now = new Date()): UserSettings {
     last_sync_at: null,
     last_active_learning_day: today,
     last_soft_reschedule_day: null,
+    sessions_since_soft_reschedule: 0,
     return_days_count: 0,
     active_days: [],
   };
@@ -548,6 +549,92 @@ export async function saveSessionAtomic(session: SessionRecord): Promise<void> {
   await db.sessions.put(session);
 }
 
+/**
+ * Single IndexedDB readwrite transaction covering session state, word progress,
+ * review event, and sync_queue to eliminate split-brain on mobile tab kills.
+ */
+export async function commitCardStepAtomic(params: {
+  session: SessionRecord;
+  progress?: UserWordProgress | null;
+  reviewEvent?: ReviewEvent | null;
+  deleteReviewEventId?: string | null;
+}): Promise<void> {
+  const { session, progress, reviewEvent, deleteReviewEventId } = params;
+  await db.transaction(
+    'rw',
+    [db.sessions, db.user_word_progress, db.review_events, db.sync_queue],
+    async () => {
+      await db.sessions.put(session);
+      if (progress) {
+        await db.user_word_progress.put(progress);
+      }
+      if (deleteReviewEventId) {
+        await db.review_events.delete(deleteReviewEventId);
+        await db.sync_queue.delete(`sq_${deleteReviewEventId}`);
+      }
+      if (reviewEvent) {
+        await db.review_events.put(reviewEvent);
+        await db.sync_queue.put({
+          id: `sq_${reviewEvent.id}`,
+          table: 'review_events',
+          record_id: reviewEvent.id,
+          payload: reviewEvent,
+          created_at: reviewEvent.created_at,
+          attempts: 0,
+        });
+      }
+    }
+  );
+}
+
+/**
+ * Commits dynamic soft-reschedule updates, session record, and resets the
+ * sessions_since_soft_reschedule counter atomically.
+ */
+export async function commitSoftRescheduleAtomic(params: {
+  session: SessionRecord;
+  updatedProgress: UserWordProgress[];
+  events: ReviewEvent[];
+  learningDay: string;
+}): Promise<UserSettings | null> {
+  const { session, updatedProgress, events, learningDay } = params;
+  let updatedSettings: UserSettings | null = null;
+  await db.transaction(
+    'rw',
+    [db.sessions, db.user_word_progress, db.review_events, db.sync_queue, db.user_settings],
+    async () => {
+      if (updatedProgress.length > 0) {
+        await db.user_word_progress.bulkPut(updatedProgress);
+      }
+      if (events.length > 0) {
+        await db.review_events.bulkPut(events);
+        await db.sync_queue.bulkPut(
+          events.map((ev) => ({
+            id: `sq_${ev.id}`,
+            table: 'review_events',
+            record_id: ev.id,
+            payload: ev,
+            created_at: ev.created_at,
+            attempts: 0,
+          }))
+        );
+      }
+      await db.sessions.put(session);
+      const current = await db.user_settings.get('default');
+      if (current) {
+        updatedSettings = {
+          ...current,
+          last_soft_reschedule_day: learningDay,
+          sessions_since_soft_reschedule: 0,
+          updated_at: new Date().toISOString(),
+        };
+        await db.user_settings.put(updatedSettings);
+      }
+    }
+  );
+  return updatedSettings;
+}
+
 export async function getResumableSession(now: Date, boundaryHour: number): Promise<SessionRecord | null> {
   const candidates = await db.sessions
     .where('status')
@@ -563,6 +650,11 @@ export async function getResumableSession(now: Date, boundaryHour: number): Prom
 }
 
 export async function recordSessionCompletion(session: SessionRecord, now: Date, settings: UserSettings): Promise<UserSettings> {
+  // Early exits (< 3 answered cards) are saved as partial_completed and do not pollute active_days or counters
+  if (session.status !== 'completed') {
+    return settings;
+  }
+
   const today = getLearningDay(now, settings.day_boundary_hour);
   const activeDaysSet = new Set(settings.active_days);
   const prevLast = settings.last_active_learning_day;
@@ -573,11 +665,19 @@ export async function recordSessionCompletion(session: SessionRecord, now: Date,
   }
   activeDaysSet.add(today);
 
+  const prevSinceSoft =
+    typeof settings.sessions_since_soft_reschedule === 'number' &&
+    Number.isFinite(settings.sessions_since_soft_reschedule)
+      ? settings.sessions_since_soft_reschedule
+      : 0;
+  const nextSinceSoft = session.is_return_session ? 1 : prevSinceSoft + 1;
+
   const updatedSettings = await updateSettings({
     last_active_learning_day: today,
     active_days: Array.from(activeDaysSet).sort(),
     return_days_count: returnDaysCount,
     last_soft_reschedule_day: session.is_return_session ? today : settings.last_soft_reschedule_day,
+    sessions_since_soft_reschedule: nextSinceSoft,
   });
   return updatedSettings;
 }

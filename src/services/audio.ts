@@ -605,7 +605,7 @@ export async function speakExample(
   if (
     isEnglish &&
     preferredLocale === 'us' &&
-    (activeAudioCourse.voiceEngine === 'kitten-nano' || Boolean(options?.englishVoice))
+    activeAudioCourse.voiceEngine === 'kitten-nano'
   ) {
     if (isKittenLangReady('en')) {
       const synth = await synthesizeKittenWav(

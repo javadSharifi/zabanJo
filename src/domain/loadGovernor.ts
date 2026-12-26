@@ -1,6 +1,31 @@
 import { EnergyMode, UserWordProgress, WordRecord } from '../types';
-import { balanceOffRestDay } from './dayBoundary';
+import { balanceOffRestDay, diffLearningDays } from './dayBoundary';
 import { computeRetrievability } from './fsrs';
+
+export const SOFT_RESCHEDULE_DAILY_CAP = 35;
+export const SOFT_RESCHEDULE_NEW_WORD_WINDOW = 3;
+export const SOFT_RESCHEDULE_LEGACY_EXPIRY_DAYS = 7;
+
+export function resolveSessionsSinceSoftReschedule(
+  settings: {
+    sessions_since_soft_reschedule?: number | null;
+    last_soft_reschedule_day?: string | null;
+  },
+  todayStr: string
+): number {
+  if (
+    typeof settings.sessions_since_soft_reschedule === 'number' &&
+    Number.isFinite(settings.sessions_since_soft_reschedule)
+  ) {
+    return Math.max(0, Math.floor(settings.sessions_since_soft_reschedule));
+  }
+  if (!settings.last_soft_reschedule_day) {
+    return 0;
+  }
+  const daysAgo = diffLearningDays(settings.last_soft_reschedule_day, todayStr);
+  // Legacy accounts without the explicit counter re-engage the backlog brake after 7 days
+  return daysAgo > SOFT_RESCHEDULE_LEGACY_EXPIRY_DAYS ? 0 : 1;
+}
 
 export interface LoadBudgetInput {
   energy: EnergyMode;
@@ -94,13 +119,17 @@ export function evaluateLoadGovernor(input: LoadBudgetInput): LoadBudgetPlan {
         : Math.max(6, Math.floor(maxReviews * 0.5));
     maxReviews = Math.min(maxReviews, returnReviewCap);
   } else if (dueCount > 40) {
-    // Normal accumulation cap: if > 40 due and NOT just after soft reschedule
-    if (sessionsSinceSoftReschedule === 0) {
-      maxNewWords = 0;
-    } else if (sessionsSinceSoftReschedule >= 1 && energy !== 'tired' && !isConsolidationWeek) {
-      // After soft reschedule, from session 2 onward bring back new words scaled by energy
+    // Normal accumulation cap: only allow limited new words inside sessions 1..3 after a soft reschedule
+    if (
+      sessionsSinceSoftReschedule >= 1 &&
+      sessionsSinceSoftReschedule <= SOFT_RESCHEDULE_NEW_WORD_WINDOW &&
+      energy !== 'tired' &&
+      !isConsolidationWeek
+    ) {
       const backlogCap = energy === 'energetic' ? 5 : 3;
       maxNewWords = Math.max(2, Math.min(maxNewWords, backlogCap));
+    } else {
+      maxNewWords = 0;
     }
   }
 
@@ -129,7 +158,7 @@ export function softRescheduleQueue(
   restDays: number[],
   boundaryHour = 4,
   keepTodayCount = 12,
-  spreadMaxDays = 14
+  spreadMaxDays?: number
 ): { todayIds: number[]; updatedProgress: UserWordProgress[] } {
   if (dueProgress.length <= keepTodayCount) {
     return {
@@ -153,9 +182,13 @@ export function softRescheduleQueue(
 
   const todaySlice = scored.slice(0, keepTodayCount).map((s) => s.p);
   const restSlice = scored.slice(keepTodayCount).map((s) => s.p);
+  // Dynamic spread horizon prevents daily soft-reschedule loops on huge backlogs (e.g. 1200 cards)
+  const effectiveSpreadDays =
+    spreadMaxDays ??
+    Math.min(45, Math.max(14, Math.ceil(restSlice.length / SOFT_RESCHEDULE_DAILY_CAP)));
 
   const updatedProgress: UserWordProgress[] = restSlice.map((item, idx) => {
-    const stepDays = 1 + (idx % Math.max(1, spreadMaxDays));
+    const stepDays = 1 + (idx % Math.max(1, effectiveSpreadDays));
     const target = new Date(now.getTime() + stepDays * 86400000);
     const balanced = balanceOffRestDay(target, restDays, boundaryHour, 'alternate', item.word_id);
     return {

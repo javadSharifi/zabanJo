@@ -183,7 +183,7 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
   const PAGE_SIZE = 40;
   const [subTab, setSubTab] = useState<'words' | 'settings'>('words');
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'learning' | 'mastered_skip' | 'parked'>('all');
+  const [filter, setFilter] = useState<'all' | 'not_known' | 'learning' | 'mastered_skip' | 'parked'>('all');
   const [cefrFilter, setCefrFilter] = useState<CefrFilter>('all');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -264,6 +264,7 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
               }
               if (filter === 'all') return true;
               const prog = progressMap.get(w.id);
+              if (filter === 'not_known') return !prog || prog.status === 'new';
               if (filter === 'learning') {
                 return Boolean(prog && (prog.status === 'learning' || prog.status === 'review'));
               }
@@ -471,6 +472,7 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
             {[
               { id: 'all' as const, label: 'همه' },
+              { id: 'not_known' as const, label: 'بلد نیستم' },
               { id: 'learning' as const, label: 'در حال یادگیری' },
               { id: 'mastered_skip' as const, label: 'بلدم' },
               { id: 'parked' as const, label: 'سخت / کنارگذاشته' },
@@ -928,16 +930,18 @@ export const WordsAndSettingsView: React.FC<WordsAndSettingsViewProps> = ({
             </div>
           </section>
 
-          {/* Language-specific Kitten TTS 2 Nano Card (shows EN voices for English, IT voices for Italian) */}
-          <ItalianTtsSettingsCard
-            lang={activeCourse.sourceLanguage === 'it' ? 'it' : 'en'}
-            selectedEnglishVoice={settings.english_voice}
-            selectedVoice={settings.italian_voice}
-            quietMode={quietMode}
-            onSelectEnglishVoice={(voice) => void patchSettings({ english_voice: voice })}
-            onSelectVoice={(voice) => void patchSettings({ italian_voice: voice })}
-            onTriggerToast={onTriggerToast}
-          />
+          {/* Language-specific Kitten TTS 2 Nano Card (only when user selects kitten-nano engine) */}
+          {settings.voice_engine === 'kitten-nano' && (
+            <ItalianTtsSettingsCard
+              lang={activeCourse.sourceLanguage === 'it' ? 'it' : 'en'}
+              selectedEnglishVoice={settings.english_voice}
+              selectedVoice={settings.italian_voice}
+              quietMode={quietMode}
+              onSelectEnglishVoice={(voice) => void patchSettings({ english_voice: voice })}
+              onSelectVoice={(voice) => void patchSettings({ italian_voice: voice })}
+              onTriggerToast={onTriggerToast}
+            />
+          )}
 
           {/* Rest Days & 4 AM Day Boundary */}
           <section className="joy-card rounded-[26px] p-4 space-y-3.5">

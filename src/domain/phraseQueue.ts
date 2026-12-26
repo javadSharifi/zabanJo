@@ -39,18 +39,32 @@ export function createSavedPhrase(
   sourceStoryId: string | null,
   wordIds: number[],
   now: Date,
-  courseId = 'en-fa'
+  courseId = 'en-fa',
+  contextNote?: string | null
 ): SavedPhrase {
+  const iso = now.toISOString();
   return {
     id: `phr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     course_id: courseId,
-    phrase_en: phraseEn.trim(),
+    phrase_en: phraseEn.trim().replace(/\s+/g, ' '),
     translation_fa: translationFa.trim(),
+    context_note: contextNote ? contextNote.trim() || null : null,
     source_story_id: sourceStoryId,
     word_ids: wordIds,
     status: 'active',
-    created_at: now.toISOString(),
+    created_at: iso,
     last_practiced_at: null,
+    leitner_box: 1,
+    due_at: iso,
+    reps: 0,
+    lapses: 0,
+    last_result: null,
+    graduated_at: null,
+    stability: 0,
+    difficulty: 5.0,
+    consecutive_failures: 0,
+    schedule_source: 'fsrs',
+    updated_at: iso,
   };
 }
 

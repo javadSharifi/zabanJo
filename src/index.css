@@ -205,11 +205,18 @@ html.dark .lesson-surface {
   100% { transform: translateX(-160%) skewX(-22deg); }
 }
 
+.joy-shimmer-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
 .joy-shimmer-btn::after {
   content: '';
   position: absolute;
   top: 0;
   bottom: 0;
+  right: 0;
   width: 42%;
   background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
   animation: joyShimmerSweep 4.2s ease-in-out infinite;
